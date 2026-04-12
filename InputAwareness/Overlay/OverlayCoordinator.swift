@@ -1,10 +1,10 @@
 import AppKit
 
 final class OverlayCoordinator {
-    private let pointerOffset = CGPoint(x: 10, y: -10)
-
+    private var appSettings = AppSettings.makeDefaults()
     private var panels: [CGDirectDisplayID: OverlayPanel] = [:]
     private var currentSnapshot = InputSourceSnapshot.unknown
+    private var currentResolvedSettings = AppSettings.makeDefaults().resolvedIndicatorSettings(for: .unknown)
     private var latestPointerLocation = NSEvent.mouseLocation
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
     private var activeDisplayID: CGDirectDisplayID?
@@ -24,12 +24,26 @@ final class OverlayCoordinator {
         teardownPanels()
     }
 
-    func updateInputSource(_ snapshot: InputSourceSnapshot) {
-        currentSnapshot = snapshot
+    func apply(settings: AppSettings) {
+        appSettings = settings
+        refreshResolvedSettings()
 
         for panel in panels.values {
-            panel.updateState(snapshot.state)
+            panel.updateResolvedSettings(currentResolvedSettings)
         }
+
+        positionHalo()
+    }
+
+    func updateInputSource(_ snapshot: InputSourceSnapshot) {
+        currentSnapshot = snapshot
+        refreshResolvedSettings()
+
+        for panel in panels.values {
+            panel.updateResolvedSettings(currentResolvedSettings)
+        }
+
+        positionHalo()
     }
 
     func updatePointerLocation(_ point: CGPoint) {
@@ -67,10 +81,10 @@ final class OverlayCoordinator {
 
             if let panel = panels[displayID] {
                 panel.updateFrame(for: screen)
-                panel.updateState(currentSnapshot.state)
+                panel.updateResolvedSettings(currentResolvedSettings)
             } else {
                 let panel = OverlayPanel(screen: screen)
-                panel.updateState(currentSnapshot.state)
+                panel.updateResolvedSettings(currentResolvedSettings)
                 panels[displayID] = panel
             }
         }
@@ -101,11 +115,15 @@ final class OverlayCoordinator {
         }
 
         let localPoint = CGPoint(
-            x: latestPointerLocation.x - activeScreen.frame.minX + pointerOffset.x,
-            y: latestPointerLocation.y - activeScreen.frame.minY + pointerOffset.y
+            x: latestPointerLocation.x - activeScreen.frame.minX + CGFloat(currentResolvedSettings.offsetX),
+            y: latestPointerLocation.y - activeScreen.frame.minY + CGFloat(currentResolvedSettings.offsetY)
         )
 
         panel.moveHalo(to: localPoint)
+    }
+
+    private func refreshResolvedSettings() {
+        currentResolvedSettings = appSettings.resolvedIndicatorSettings(for: currentSnapshot.state)
     }
 
     private func displayID(for screen: NSScreen) -> CGDirectDisplayID? {

@@ -9,13 +9,15 @@
 /* Begin PBXBuildFile section */
 			A10001 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10001 /* main.swift */; };
 			A10002 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10002 /* AppDelegate.swift */; };
-			A10003 /* StatusItemController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10003 /* StatusItemController.swift */; };
-			A10010 /* ControlPanelController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10012 /* ControlPanelController.swift */; };
-			A10004 /* InputSourceMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10004 /* InputSourceMonitor.swift */; };
+		A10003 /* StatusItemController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10003 /* StatusItemController.swift */; };
+		A10010 /* ControlPanelController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10012 /* ControlPanelController.swift */; };
+		A10004 /* InputSourceMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10004 /* InputSourceMonitor.swift */; };
 		A10005 /* PointerActivityMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10005 /* PointerActivityMonitor.swift */; };
 		A10006 /* OverlayPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10006 /* OverlayPanel.swift */; };
 		A10007 /* HaloView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10007 /* HaloView.swift */; };
 		A10008 /* OverlayCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10008 /* OverlayCoordinator.swift */; };
+		A10011 /* AppSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10013 /* AppSettings.swift */; };
+		A10012 /* SettingsStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10014 /* SettingsStore.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -30,6 +32,8 @@
 		B10008 /* OverlayCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OverlayCoordinator.swift; sourceTree = "<group>"; };
 		B10009 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		B10010 /* README.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = README.md; sourceTree = "<group>"; };
+		B10013 /* AppSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppSettings.swift; sourceTree = "<group>"; };
+		B10014 /* SettingsStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsStore.swift; sourceTree = "<group>"; };
 		B10099 /* InputAwareness.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = InputAwareness.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -98,6 +102,8 @@
 		D10005 /* Support */ = {
 			isa = PBXGroup;
 			children = (
+				B10013 /* AppSettings.swift */,
+				B10014 /* SettingsStore.swift */,
 			);
 			path = Support;
 			sourceTree = "<group>";
@@ -183,11 +189,13 @@
 					A10003 /* StatusItemController.swift in Sources */,
 					A10010 /* ControlPanelController.swift in Sources */,
 					A10004 /* InputSourceMonitor.swift in Sources */,
-				A10005 /* PointerActivityMonitor.swift in Sources */,
-					A10006 /* OverlayPanel.swift in Sources */,
-					A10007 /* HaloView.swift in Sources */,
-					A10008 /* OverlayCoordinator.swift in Sources */,
-				);
+					A10005 /* PointerActivityMonitor.swift in Sources */,
+						A10006 /* OverlayPanel.swift in Sources */,
+						A10007 /* HaloView.swift in Sources */,
+						A10008 /* OverlayCoordinator.swift in Sources */,
+						A10011 /* AppSettings.swift in Sources */,
+						A10012 /* SettingsStore.swift in Sources */,
+					);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */

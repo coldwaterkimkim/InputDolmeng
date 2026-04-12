@@ -1,41 +1,20 @@
 import AppKit
 
-enum HaloStyle: String {
-    case softHalo
-    case microRing
-    case accentDot
-
-    static var selected: HaloStyle {
-        let rawValue = ProcessInfo.processInfo.environment["INPUT_AWARENESS_STYLE"]?.lowercased()
-
-        switch rawValue {
-        case "soft", "softhalo", "halo":
-            return .softHalo
-        case "dot", "accent", "accentdot":
-            return .accentDot
-        default:
-            return .microRing
-        }
-    }
-}
-
 final class HaloView: NSView {
-    static var preferredSize: CGSize {
-        switch HaloStyle.selected {
-        case .softHalo:
-            return CGSize(width: 24, height: 24)
-        case .microRing:
-            return CGSize(width: 18, height: 18)
-        case .accentDot:
-            return CGSize(width: 10, height: 10)
-        }
-    }
-
     private let outerGlowLayer = CAShapeLayer()
     private let midGlowLayer = CAShapeLayer()
     private let coreLayer = CAShapeLayer()
+    private let imageLayer = CALayer()
 
+    private var currentStyle: IndicatorStyle = .ring
     private var currentColor = NSColor.systemGray
+    private var currentOpacity: CGFloat = 1.0
+    private var currentSize: CGFloat = 18
+    private var currentImagePath: String?
+
+    var preferredSize: CGSize {
+        CGSize(width: currentSize, height: currentSize)
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -43,27 +22,35 @@ final class HaloView: NSView {
         layer = CALayer()
         layer?.backgroundColor = NSColor.clear.cgColor
         configureLayers()
-        apply(state: .unknown)
+        apply(settings: AppSettings.makeDefaults().resolvedIndicatorSettings(for: .unknown))
     }
 
     required init?(coder: NSCoder) {
-        return nil
+        nil
     }
 
     override func layout() {
         super.layout()
-        layoutHaloLayers()
+        layoutIndicatorLayers()
     }
 
-    func apply(state: InputSourceState) {
-        currentColor = color(for: state)
-        updateHaloColors()
+    func apply(settings: ResolvedIndicatorSettings) {
+        currentStyle = settings.style
+        currentColor = settings.color.nsColor
+        currentOpacity = CGFloat(settings.opacity)
+        currentSize = CGFloat(settings.size)
+        currentImagePath = settings.customImagePath
+        frame.size = preferredSize
+
+        layoutIndicatorLayers()
+        updateIndicatorColors()
+        updateImageLayer()
     }
 
     private func configureLayers() {
         guard let rootLayer = layer else { return }
 
-        for sublayer in [outerGlowLayer, midGlowLayer, coreLayer] {
+        for sublayer in [outerGlowLayer, midGlowLayer, coreLayer, imageLayer] {
             sublayer.masksToBounds = false
             sublayer.actions = [
                 "bounds": NSNull(),
@@ -75,6 +62,7 @@ final class HaloView: NSView {
                 "lineWidth": NSNull(),
                 "fillColor": NSNull(),
                 "strokeColor": NSNull(),
+                "contents": NSNull(),
             ]
             rootLayer.addSublayer(sublayer)
         }
@@ -82,101 +70,91 @@ final class HaloView: NSView {
         outerGlowLayer.shadowOffset = .zero
         midGlowLayer.shadowOffset = .zero
         coreLayer.shadowOffset = .zero
+        imageLayer.contentsGravity = .resizeAspect
     }
 
-    private func layoutHaloLayers() {
+    private func layoutIndicatorLayers() {
         let bounds = self.bounds
 
-        switch HaloStyle.selected {
-        case .softHalo:
-            let outerRect = bounds
-            let innerRect = bounds.insetBy(dx: 6, dy: 6)
-            let coreRect = bounds.insetBy(dx: 10, dy: 10)
+        outerGlowLayer.frame = bounds
+        midGlowLayer.frame = bounds
+        coreLayer.frame = bounds
+        imageLayer.frame = bounds
 
-            outerGlowLayer.frame = bounds
-            outerGlowLayer.path = CGPath(ellipseIn: outerRect, transform: nil)
+        switch currentStyle {
+        case .none, .customImage:
+            outerGlowLayer.path = nil
+            midGlowLayer.path = nil
+            coreLayer.path = nil
 
-            midGlowLayer.frame = bounds
-            midGlowLayer.path = CGPath(ellipseIn: innerRect, transform: nil)
+        case .halo:
+            outerGlowLayer.path = CGPath(ellipseIn: bounds, transform: nil)
+            midGlowLayer.path = CGPath(ellipseIn: bounds.insetBy(dx: bounds.width * 0.25, dy: bounds.height * 0.25), transform: nil)
+            coreLayer.path = CGPath(ellipseIn: bounds.insetBy(dx: bounds.width * 0.42, dy: bounds.height * 0.42), transform: nil)
 
-            coreLayer.frame = bounds
-            coreLayer.path = CGPath(ellipseIn: coreRect, transform: nil)
+        case .ring:
+            outerGlowLayer.path = CGPath(ellipseIn: bounds.insetBy(dx: 1, dy: 1), transform: nil)
+            midGlowLayer.path = CGPath(ellipseIn: bounds.insetBy(dx: bounds.width * 0.20, dy: bounds.height * 0.20), transform: nil)
+            coreLayer.path = CGPath(ellipseIn: bounds.insetBy(dx: bounds.width * 0.39, dy: bounds.height * 0.39), transform: nil)
 
-        case .microRing:
-            let outerRect = bounds.insetBy(dx: 1, dy: 1)
-            let innerRect = bounds.insetBy(dx: 3.5, dy: 3.5)
-            let coreRect = bounds.insetBy(dx: 7, dy: 7)
-
-            outerGlowLayer.frame = bounds
-            outerGlowLayer.path = CGPath(ellipseIn: outerRect, transform: nil)
-
-            midGlowLayer.frame = bounds
-            midGlowLayer.path = CGPath(ellipseIn: innerRect, transform: nil)
-
-            coreLayer.frame = bounds
-            coreLayer.path = CGPath(ellipseIn: coreRect, transform: nil)
-
-        case .accentDot:
-            let glowRect = bounds.insetBy(dx: 0.5, dy: 0.5)
-            let coreRect = bounds.insetBy(dx: 2.5, dy: 2.5)
-
-            outerGlowLayer.frame = bounds
-            outerGlowLayer.path = CGPath(ellipseIn: glowRect, transform: nil)
-
-            midGlowLayer.frame = bounds
-            midGlowLayer.path = CGPath(ellipseIn: coreRect, transform: nil)
-
-            coreLayer.frame = bounds
+        case .dot:
+            outerGlowLayer.path = CGPath(ellipseIn: bounds.insetBy(dx: 0.5, dy: 0.5), transform: nil)
+            midGlowLayer.path = CGPath(ellipseIn: bounds.insetBy(dx: bounds.width * 0.25, dy: bounds.height * 0.25), transform: nil)
             coreLayer.path = nil
         }
     }
 
-    private func updateHaloColors() {
-        switch HaloStyle.selected {
-        case .softHalo:
-            outerGlowLayer.fillColor = currentColor.withAlphaComponent(0.08).cgColor
+    private func updateIndicatorColors() {
+        imageLayer.isHidden = currentStyle != .customImage
+
+        switch currentStyle {
+        case .none:
+            clearShapeLayers()
+
+        case .halo:
+            outerGlowLayer.fillColor = currentColor.withAlphaComponent(0.08 * currentOpacity).cgColor
             outerGlowLayer.strokeColor = nil
             outerGlowLayer.shadowColor = currentColor.cgColor
-            outerGlowLayer.shadowOpacity = 0.16
+            outerGlowLayer.shadowOpacity = Float(0.16 * currentOpacity)
             outerGlowLayer.shadowRadius = 6
 
-            midGlowLayer.fillColor = currentColor.withAlphaComponent(0.12).cgColor
+            midGlowLayer.fillColor = currentColor.withAlphaComponent(0.12 * currentOpacity).cgColor
             midGlowLayer.strokeColor = nil
             midGlowLayer.shadowColor = currentColor.cgColor
-            midGlowLayer.shadowOpacity = 0.10
+            midGlowLayer.shadowOpacity = Float(0.10 * currentOpacity)
             midGlowLayer.shadowRadius = 3
 
-            coreLayer.fillColor = currentColor.withAlphaComponent(0.30).cgColor
+            coreLayer.fillColor = currentColor.withAlphaComponent(0.30 * currentOpacity).cgColor
             coreLayer.strokeColor = nil
             coreLayer.shadowOpacity = 0
             coreLayer.shadowRadius = 0
 
-        case .microRing:
+        case .ring:
             outerGlowLayer.fillColor = NSColor.clear.cgColor
-            outerGlowLayer.strokeColor = currentColor.withAlphaComponent(0.34).cgColor
+            outerGlowLayer.strokeColor = currentColor.withAlphaComponent(0.34 * currentOpacity).cgColor
             outerGlowLayer.lineWidth = 1.25
             outerGlowLayer.shadowColor = currentColor.cgColor
-            outerGlowLayer.shadowOpacity = 0.10
+            outerGlowLayer.shadowOpacity = Float(0.10 * currentOpacity)
             outerGlowLayer.shadowRadius = 2
 
-            midGlowLayer.fillColor = currentColor.withAlphaComponent(0.05).cgColor
+            midGlowLayer.fillColor = currentColor.withAlphaComponent(0.05 * currentOpacity).cgColor
             midGlowLayer.strokeColor = nil
             midGlowLayer.shadowOpacity = 0
             midGlowLayer.shadowRadius = 0
 
-            coreLayer.fillColor = currentColor.withAlphaComponent(0.30).cgColor
+            coreLayer.fillColor = currentColor.withAlphaComponent(0.30 * currentOpacity).cgColor
             coreLayer.strokeColor = nil
             coreLayer.shadowOpacity = 0
             coreLayer.shadowRadius = 0
 
-        case .accentDot:
-            outerGlowLayer.fillColor = currentColor.withAlphaComponent(0.12).cgColor
+        case .dot:
+            outerGlowLayer.fillColor = currentColor.withAlphaComponent(0.12 * currentOpacity).cgColor
             outerGlowLayer.strokeColor = nil
             outerGlowLayer.shadowColor = currentColor.cgColor
-            outerGlowLayer.shadowOpacity = 0.08
+            outerGlowLayer.shadowOpacity = Float(0.08 * currentOpacity)
             outerGlowLayer.shadowRadius = 2
 
-            midGlowLayer.fillColor = currentColor.withAlphaComponent(0.44).cgColor
+            midGlowLayer.fillColor = currentColor.withAlphaComponent(0.44 * currentOpacity).cgColor
             midGlowLayer.strokeColor = nil
             midGlowLayer.shadowOpacity = 0
             midGlowLayer.shadowRadius = 0
@@ -185,17 +163,37 @@ final class HaloView: NSView {
             coreLayer.strokeColor = nil
             coreLayer.shadowOpacity = 0
             coreLayer.shadowRadius = 0
+
+        case .customImage:
+            clearShapeLayers()
         }
     }
 
-    private func color(for state: InputSourceState) -> NSColor {
-        switch state {
-        case .kor:
-            return NSColor(srgbRed: 1.0, green: 0.69, blue: 0.30, alpha: 1.0)
-        case .eng:
-            return NSColor(srgbRed: 0.24, green: 0.79, blue: 1.0, alpha: 1.0)
-        case .unknown:
-            return NSColor(srgbRed: 0.68, green: 0.70, blue: 0.74, alpha: 1.0)
+    private func updateImageLayer() {
+        guard currentStyle == .customImage else {
+            imageLayer.contents = nil
+            return
+        }
+
+        guard
+            let currentImagePath,
+            let image = NSImage(contentsOfFile: currentImagePath),
+            let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        else {
+            imageLayer.contents = nil
+            return
+        }
+
+        imageLayer.opacity = Float(currentOpacity)
+        imageLayer.contents = cgImage
+    }
+
+    private func clearShapeLayers() {
+        for layer in [outerGlowLayer, midGlowLayer, coreLayer] {
+            layer.fillColor = NSColor.clear.cgColor
+            layer.strokeColor = nil
+            layer.shadowOpacity = 0
+            layer.shadowRadius = 0
         }
     }
 }

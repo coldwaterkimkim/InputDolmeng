@@ -4,6 +4,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let showControlPanelOnLaunch = ProcessInfo.processInfo.environment["INPUT_AWARENESS_SHOW_CONTROL_PANEL"] == "1"
     private let statusOnlyMode = ProcessInfo.processInfo.environment["INPUT_AWARENESS_STATUS_ONLY"] == "1"
     private let inputSourceMonitor = InputSourceMonitor()
+    private let settingsStore = SettingsStore.shared
     private lazy var pointerActivityMonitor = PointerActivityMonitor()
     private lazy var overlayCoordinator = OverlayCoordinator()
     private let statusItemController = StatusItemController()
@@ -17,6 +18,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         statusItemController.onQuit = {
             NSApp.terminate(nil)
+        }
+
+        settingsStore.onChange = { [weak self] settings in
+            guard self?.statusOnlyMode == false else { return }
+            self?.overlayCoordinator.apply(settings: settings)
         }
 
         inputSourceMonitor.onSnapshotChange = { [weak self] snapshot in
@@ -52,6 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func startRuntime() {
         if !statusOnlyMode {
+            overlayCoordinator.apply(settings: settingsStore.settings)
             overlayCoordinator.start()
             pointerActivityMonitor.start()
         }

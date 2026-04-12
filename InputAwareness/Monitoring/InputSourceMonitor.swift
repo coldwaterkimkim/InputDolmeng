@@ -1,20 +1,24 @@
 import Carbon
 import Foundation
 
-enum InputSourceState: Equatable {
-    case kor
-    case eng
+enum InputSourceState: String, Codable, CaseIterable {
+    case korean
+    case english
     case unknown
 
     var displayLabel: String {
         switch self {
-        case .kor:
+        case .korean:
             return "KOR"
-        case .eng:
+        case .english:
             return "ENG"
         case .unknown:
             return "UNKNOWN"
         }
+    }
+
+    var storageKey: String {
+        rawValue
     }
 }
 
@@ -104,11 +108,11 @@ final class InputSourceMonitor {
     private func classifyState(sourceID: String, localizedName: String, languages: [String]) -> InputSourceState {
         if let primaryLanguage = languages.first?.lowercased() {
             if primaryLanguage.hasPrefix("ko") {
-                return .kor
+                return .korean
             }
 
             if primaryLanguage.hasPrefix("en") {
-                return .eng
+                return .english
             }
         }
 
@@ -116,11 +120,11 @@ final class InputSourceMonitor {
         let normalizedName = localizedName.lowercased()
 
         if normalizedID.contains("korean") || normalizedName.contains("korean") {
-            return .kor
+            return .korean
         }
 
         if normalizedID.contains("abc") || normalizedID.contains("us") || normalizedName == "abc" || normalizedName == "u.s." {
-            return .eng
+            return .english
         }
 
         return .unknown

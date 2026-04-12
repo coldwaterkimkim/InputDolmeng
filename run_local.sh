@@ -21,6 +21,8 @@ swiftc -sdk "$(xcrun --show-sdk-path)" \
   "$ROOT_DIR/InputAwareness/Overlay/HaloView.swift" \
   "$ROOT_DIR/InputAwareness/Overlay/OverlayPanel.swift" \
   "$ROOT_DIR/InputAwareness/Overlay/OverlayCoordinator.swift" \
+  "$ROOT_DIR/InputAwareness/Support/AppSettings.swift" \
+  "$ROOT_DIR/InputAwareness/Support/SettingsStore.swift" \
   -o "$APP_PATH/Contents/MacOS/InputAwareness"
 
 cp "$ROOT_DIR/InputAwareness/Info.plist" "$APP_PATH/Contents/Info.plist"

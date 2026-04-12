@@ -2,7 +2,8 @@ import AppKit
 
 final class OverlayPanel: NSPanel {
     private let rootView = NSView()
-    private let haloView = HaloView(frame: CGRect(origin: .zero, size: HaloView.preferredSize))
+    private let haloView = HaloView(frame: .zero)
+    private var resolvedSettings = AppSettings.makeDefaults().resolvedIndicatorSettings(for: .unknown)
 
     init(screen: NSScreen) {
         super.init(
@@ -46,17 +47,22 @@ final class OverlayPanel: NSPanel {
         orderFrontRegardless()
     }
 
-    func updateState(_ state: InputSourceState) {
-        haloView.apply(state: state)
+    func updateResolvedSettings(_ settings: ResolvedIndicatorSettings) {
+        resolvedSettings = settings
+        haloView.apply(settings: settings)
+
+        if !settings.shouldDisplay {
+            haloView.isHidden = true
+        }
     }
 
     func moveHalo(to localPoint: CGPoint?) {
-        guard let localPoint else {
+        guard resolvedSettings.shouldDisplay, let localPoint else {
             haloView.isHidden = true
             return
         }
 
-        let haloSize = HaloView.preferredSize
+        let haloSize = haloView.preferredSize
         let unclampedOrigin = CGPoint(
             x: localPoint.x - (haloSize.width / 2),
             y: localPoint.y - (haloSize.height / 2)
