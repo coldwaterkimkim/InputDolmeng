@@ -1,0 +1,336 @@
+import AppKit
+
+private final class DisplayLayoutWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+}
+
+private final class DisplayPreviewCanvasView: NSView {
+    override var isFlipped: Bool {
+        false
+    }
+}
+
+private final class DisplayIndicatorTokenView: NSView {
+    var indicatorID: String = ""
+    var onDragChanged: ((String, CGPoint) -> Void)?
+    var onDragEnded: ((String, CGPoint) -> Void)?
+
+    private let numberLabel = NSTextField(labelWithString: "")
+    private var dragOffset = CGPoint.zero
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = frameRect.width / 2
+        layer?.borderWidth = 2
+        layer?.borderColor = NSColor.controlAccentColor.cgColor
+        layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.9).cgColor
+
+        numberLabel.alignment = .center
+        numberLabel.font = .systemFont(ofSize: 11, weight: .bold)
+        numberLabel.textColor = .labelColor
+        numberLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(numberLabel)
+
+        NSLayoutConstraint.activate([
+            numberLabel.centerXAnchor.constraint(equalTo: centerXAnchor),
+            numberLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        nil
+    }
+
+    func configure(index: Int) {
+        numberLabel.stringValue = "\(index)"
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let superview else { return }
+        let location = superview.convert(event.locationInWindow, from: nil)
+        dragOffset = CGPoint(x: location.x - frame.midX, y: location.y - frame.midY)
+        onDragChanged?(indicatorID, CGPoint(x: location.x - dragOffset.x, y: location.y - dragOffset.y))
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let superview else { return }
+        let location = superview.convert(event.locationInWindow, from: nil)
+        onDragChanged?(indicatorID, CGPoint(x: location.x - dragOffset.x, y: location.y - dragOffset.y))
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard let superview else { return }
+        let location = superview.convert(event.locationInWindow, from: nil)
+        onDragEnded?(indicatorID, CGPoint(x: location.x - dragOffset.x, y: location.y - dragOffset.y))
+    }
+}
+
+final class DisplayIndicatorLayoutWindowController: NSWindowController, NSWindowDelegate {
+    var onWindowWillClose: (() -> Void)?
+
+    private enum Constants {
+        static let previewMaxWidth: CGFloat = 720
+        static let previewMaxHeight: CGFloat = 420
+        static let tokenMinimumSize: CGFloat = 20
+        static let tokenMaximumSize: CGFloat = 34
+    }
+
+    private let settingsStore = SettingsStore.shared
+    private let currentSnapshotProvider: () -> InputSourceSnapshot
+    private let targetScreen: NSScreen
+    private let targetScreenFrame: CGRect
+    private var settingsObserver: NSObjectProtocol?
+
+    private let infoLabel = NSTextField(wrappingLabelWithString: "")
+    private let previewCanvas = DisplayPreviewCanvasView(frame: .zero)
+    private let closeButton = NSButton(title: "Done", target: nil, action: nil)
+    private var tokenViews: [String: DisplayIndicatorTokenView] = [:]
+    private var previewScale: CGFloat = 1
+
+    init(targetScreen: NSScreen, currentSnapshotProvider: @escaping () -> InputSourceSnapshot) {
+        self.targetScreen = targetScreen
+        self.targetScreenFrame = targetScreen.frame
+        self.currentSnapshotProvider = currentSnapshotProvider
+
+        let previewSize = Self.makePreviewSize(for: targetScreen.frame.size)
+        let window = DisplayLayoutWindow(
+            contentRect: NSRect(x: 0, y: 0, width: previewSize.width + 40, height: previewSize.height + 110),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "Display Indicator Layout"
+        window.center()
+        window.isReleasedWhenClosed = false
+        window.level = .floating
+        window.hidesOnDeactivate = false
+
+        super.init(window: window)
+        window.delegate = self
+        buildUI(previewSize: previewSize)
+        bindSettings()
+        syncFromSettings()
+    }
+
+    deinit {
+        if let settingsObserver {
+            NotificationCenter.default.removeObserver(settingsObserver)
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        nil
+    }
+
+    func showWindowAndActivate() {
+        guard let window else { return }
+        NSApp.setActivationPolicy(.accessory)
+        NSRunningApplication.current.activate(options: [.activateIgnoringOtherApps])
+        showWindow(nil)
+        window.makeKeyAndOrderFront(nil)
+        window.orderFrontRegardless()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+        onWindowWillClose?()
+    }
+
+    private func buildUI(previewSize: CGSize) {
+        guard let contentView = window?.contentView else { return }
+
+        let root = NSStackView()
+        root.orientation = .vertical
+        root.alignment = .leading
+        root.spacing = 12
+        root.translatesAutoresizingMaskIntoConstraints = false
+
+        infoLabel.font = .systemFont(ofSize: 11)
+        infoLabel.textColor = .secondaryLabelColor
+        infoLabel.maximumNumberOfLines = 2
+        infoLabel.preferredMaxLayoutWidth = previewSize.width
+
+        previewCanvas.wantsLayer = true
+        previewCanvas.layer?.cornerRadius = 12
+        previewCanvas.layer?.borderWidth = 1
+        previewCanvas.layer?.borderColor = NSColor.separatorColor.cgColor
+        previewCanvas.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+        previewCanvas.translatesAutoresizingMaskIntoConstraints = false
+        previewCanvas.widthAnchor.constraint(equalToConstant: previewSize.width).isActive = true
+        previewCanvas.heightAnchor.constraint(equalToConstant: previewSize.height).isActive = true
+
+        closeButton.bezelStyle = .rounded
+        closeButton.target = self
+        closeButton.action = #selector(handleClose)
+
+        let buttonRow = NSStackView()
+        buttonRow.orientation = .horizontal
+        buttonRow.alignment = .centerY
+        buttonRow.spacing = 8
+        buttonRow.addArrangedSubview(NSView())
+        buttonRow.addArrangedSubview(closeButton)
+
+        root.addArrangedSubview(infoLabel)
+        root.addArrangedSubview(previewCanvas)
+        root.addArrangedSubview(buttonRow)
+        contentView.addSubview(root)
+
+        NSLayoutConstraint.activate([
+            root.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 16),
+            root.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 20),
+            root.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -20),
+            root.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -16),
+        ])
+    }
+
+    private func bindSettings() {
+        settingsObserver = NotificationCenter.default.addObserver(
+            forName: .inputAwarenessSettingsDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.syncFromSettings()
+        }
+    }
+
+    private func syncFromSettings() {
+        window?.contentView?.layoutSubtreeIfNeeded()
+        let settings = settingsStore.settings
+        previewScale = previewCanvas.bounds.width / max(targetScreenFrame.width, 1)
+        let indicators = settings.global.displayIndicators
+
+        infoLabel.stringValue = "현재 마우스가 올라가 있는 디스플레이 기준 배치창이야. 원을 끌어서 위치를 바꾸면 바로 저장돼."
+        syncTokenViews(indicators: indicators)
+
+        for (index, indicator) in indicators.enumerated() {
+            guard let tokenView = tokenViews[indicator.id] else { continue }
+            tokenView.configure(index: index + 1)
+            let metrics = currentLayoutMetrics()
+            let previewOrigin = logicalPreviewOrigin(for: indicator, scaledIndicatorSize: metrics.scaledIndicatorSize)
+            let tokenFrame = visualTokenFrame(
+                fromLogicalPreviewOrigin: previewOrigin,
+                scaledIndicatorSize: metrics.scaledIndicatorSize,
+                tokenSize: metrics.tokenSize
+            )
+            tokenView.frame = tokenFrame
+            tokenView.layer?.cornerRadius = metrics.tokenSize / 2
+        }
+    }
+
+    private func syncTokenViews(indicators: [DisplayIndicatorPlacement]) {
+        let activeIDs = Set(indicators.map(\.id))
+
+        for (id, view) in tokenViews where !activeIDs.contains(id) {
+            view.removeFromSuperview()
+            tokenViews.removeValue(forKey: id)
+        }
+
+        for indicator in indicators where tokenViews[indicator.id] == nil {
+            let tokenView = DisplayIndicatorTokenView(frame: .zero)
+            tokenView.indicatorID = indicator.id
+            tokenView.onDragChanged = { [weak self] indicatorID, center in
+                self?.updateIndicator(indicatorID: indicatorID, previewCenter: center)
+            }
+            tokenView.onDragEnded = { [weak self] indicatorID, center in
+                self?.updateIndicator(indicatorID: indicatorID, previewCenter: center)
+            }
+            previewCanvas.addSubview(tokenView)
+            tokenViews[indicator.id] = tokenView
+        }
+    }
+
+    private func updateIndicator(indicatorID: String, previewCenter: CGPoint) {
+        let metrics = currentLayoutMetrics()
+        let halfScaledWidth = metrics.scaledIndicatorSize.width / 2
+        let halfScaledHeight = metrics.scaledIndicatorSize.height / 2
+        let maxX = max(0, previewCanvas.bounds.width - metrics.scaledIndicatorSize.width)
+        let maxY = max(0, previewCanvas.bounds.height - metrics.scaledIndicatorSize.height)
+
+        let previewOrigin = CGPoint(
+            x: min(max(previewCenter.x - halfScaledWidth, 0), maxX),
+            y: min(max(previewCenter.y - halfScaledHeight, 0), maxY)
+        )
+
+        let actualOrigin = CGPoint(
+            x: round(previewOrigin.x / max(previewScale, 0.0001)),
+            y: round(previewOrigin.y / max(previewScale, 0.0001))
+        )
+
+        settingsStore.updateGlobal { global in
+            guard let index = global.displayIndicators.firstIndex(where: { $0.id == indicatorID }) else { return }
+            global.displayIndicators[index].originX = actualOrigin.x
+            global.displayIndicators[index].originY = actualOrigin.y
+        }
+    }
+
+    private func currentLayoutMetrics() -> (scaledIndicatorSize: CGSize, tokenSize: CGFloat) {
+        let snapshot = currentSnapshotProvider()
+        let resolved = settingsStore.settings.resolvedIndicatorSettings(for: snapshot.state)
+        let fitted = HaloView.settings(resolved, fittingIn: targetScreenFrame.size)
+        let preferredSize = HaloView.visualSize(for: fitted)
+        let scaledIndicatorSize = CGSize(
+            width: preferredSize.width * previewScale,
+            height: preferredSize.height * previewScale
+        )
+        return (
+            scaledIndicatorSize: scaledIndicatorSize,
+            tokenSize: min(max(max(scaledIndicatorSize.width, scaledIndicatorSize.height), Constants.tokenMinimumSize), Constants.tokenMaximumSize)
+        )
+    }
+
+    private func logicalPreviewOrigin(for indicator: DisplayIndicatorPlacement, scaledIndicatorSize: CGSize) -> CGPoint {
+        let maxX = max(0, previewCanvas.bounds.width - scaledIndicatorSize.width)
+        let maxY = max(0, previewCanvas.bounds.height - scaledIndicatorSize.height)
+
+        if indicator.originX < 0 || indicator.originY < 0 {
+            return CGPoint(x: round(maxX / 2), y: round(maxY / 2))
+        }
+
+        return CGPoint(
+            x: min(max(CGFloat(indicator.originX) * previewScale, 0), maxX),
+            y: min(max(CGFloat(indicator.originY) * previewScale, 0), maxY)
+        )
+    }
+
+    private func visualTokenFrame(
+        fromLogicalPreviewOrigin origin: CGPoint,
+        scaledIndicatorSize: CGSize,
+        tokenSize: CGFloat
+    ) -> CGRect {
+        let insetX = (tokenSize - scaledIndicatorSize.width) / 2
+        let insetY = (tokenSize - scaledIndicatorSize.height) / 2
+        return CGRect(
+            x: origin.x - insetX,
+            y: origin.y - insetY,
+            width: tokenSize,
+            height: tokenSize
+        )
+    }
+
+    @objc
+    private func handleClose() {
+        close()
+    }
+
+    private static func makePreviewSize(for screenSize: CGSize) -> CGSize {
+        guard screenSize.width > 0, screenSize.height > 0 else {
+            return CGSize(width: 720, height: 405)
+        }
+
+        let widthScale = Constants.previewMaxWidth / screenSize.width
+        let heightScale = Constants.previewMaxHeight / screenSize.height
+        let scale = min(widthScale, heightScale)
+
+        return CGSize(
+            width: round(screenSize.width * scale),
+            height: round(screenSize.height * scale)
+        )
+    }
+}

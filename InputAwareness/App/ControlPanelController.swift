@@ -1,28 +1,972 @@
 import AppKit
+import Carbon
+import UniformTypeIdentifiers
 
-final class ControlPanelController: NSWindowController {
+private final class ControlPanelWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+}
+
+private enum PanelLayout {
+    static let labelWidth: CGFloat = 100
+    static let sliderWidth: CGFloat = 170
+    static let popupWidth: CGFloat = 180
+    static let rowSpacing: CGFloat = 8
+
+    static func makeLabel(_ text: String) -> NSTextField {
+        let label = NSTextField(labelWithString: text)
+        label.font = .systemFont(ofSize: 11, weight: .medium)
+        label.textColor = .secondaryLabelColor
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.widthAnchor.constraint(equalToConstant: labelWidth).isActive = true
+        return label
+    }
+
+    static func makeInlineLabel(_ text: String) -> NSTextField {
+        let label = NSTextField(labelWithString: text)
+        label.font = .systemFont(ofSize: 10, weight: .medium)
+        label.textColor = .tertiaryLabelColor
+        return label
+    }
+
+    static func makeRow(label: String, content: NSView) -> NSStackView {
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = rowSpacing
+
+        row.addArrangedSubview(makeLabel(label))
+        row.addArrangedSubview(content)
+        row.addArrangedSubview(NSView())
+        return row
+    }
+
+    static func makeSliderRow(label: String, slider: NSSlider, valueLabel: NSTextField) -> NSStackView {
+        slider.translatesAutoresizingMaskIntoConstraints = false
+        slider.widthAnchor.constraint(equalToConstant: sliderWidth).isActive = true
+
+        valueLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        valueLabel.alignment = .right
+        valueLabel.translatesAutoresizingMaskIntoConstraints = false
+        valueLabel.widthAnchor.constraint(equalToConstant: 64).isActive = true
+
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = rowSpacing
+        row.addArrangedSubview(makeLabel(label))
+        row.addArrangedSubview(slider)
+        row.addArrangedSubview(valueLabel)
+        return row
+    }
+
+    static func makeSeparator() -> NSBox {
+        let separator = NSBox()
+        separator.boxType = .separator
+        return separator
+    }
+
+    static func makeSectionBox(title: String) -> (box: NSBox, stack: NSStackView) {
+        let box = NSBox()
+        box.title = title
+        box.titleFont = .systemFont(ofSize: 12, weight: .semibold)
+        box.translatesAutoresizingMaskIntoConstraints = false
+
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 6
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        if let contentView = box.contentView {
+            contentView.addSubview(stack)
+            NSLayoutConstraint.activate([
+                stack.topAnchor.constraint(equalTo: contentView.topAnchor),
+                stack.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+                stack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+                stack.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
+            ])
+        }
+
+        return (box, stack)
+    }
+}
+
+private final class SourceWorkspaceSection: NSObject, NSTextFieldDelegate {
+    let view = NSStackView()
+    var onLayoutChanged: (() -> Void)?
+
+    private let source: InputSourceState
+    private let titleText: String
+    private let assetStore = ImageAssetStore.shared
+    private let onUpdate: (@escaping (inout SourceIndicatorOverride) -> Void) -> Void
+
+    private let disclosureButton = NSButton(title: "", target: nil, action: nil)
+    private let activeTag = NSTextField(labelWithString: " ACTIVE ")
+    private let summaryLabel = NSTextField(wrappingLabelWithString: "")
+    private let detailStack = NSStackView()
+
+    private let showSwitch = NSButton(checkboxWithTitle: "Show Indicator", target: nil, action: nil)
+    private let stylePopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let assetPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let uploadButton = NSButton(title: "Upload PNG...", target: nil, action: nil)
+    private let clearButton = NSButton(title: "Clear", target: nil, action: nil)
+    private let previewImageView = NSImageView(frame: .zero)
+    private let assetPathLabel = NSTextField(wrappingLabelWithString: "")
+    private let badgeTextField = NSTextField(string: "")
+    private let badgeBackgroundWell = NSColorWell(frame: .zero)
+    private let badgeTextWell = NSColorWell(frame: .zero)
+    private let badgeFontPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let badgeStrokeWidthSlider = NSSlider(value: 4, minValue: 0, maxValue: 10, target: nil, action: nil)
+    private let badgeStrokeWidthValueLabel = NSTextField(labelWithString: "4")
+    private let badgeTextWeightSlider = NSSlider(value: 0, minValue: -0.8, maxValue: 0.8, target: nil, action: nil)
+    private let badgeTextWeightValueLabel = NSTextField(labelWithString: "Regular")
+    private let badgeCornerRadiusSlider = NSSlider(value: 6, minValue: 0, maxValue: 18, target: nil, action: nil)
+    private let badgeCornerRadiusValueLabel = NSTextField(labelWithString: "6")
+    private let badgePreviewImageView = NSImageView(frame: .zero)
+    private let generateBadgeButton = NSButton(title: "Generate & Use", target: nil, action: nil)
+    private let sizeSlider = NSSlider(
+        value: 18,
+        minValue: IndicatorSizePolicy.minimum,
+        maxValue: IndicatorSizePolicy.sliderMaximum,
+        target: nil,
+        action: nil
+    )
+    private let sizeValueLabel = NSTextField(string: "18")
+    private let opacitySlider = NSSlider(value: 1.0, minValue: 0, maxValue: 1, target: nil, action: nil)
+    private let opacityValueLabel = NSTextField(labelWithString: "1.00")
+    private let colorWell = NSColorWell(frame: .zero)
+    private let resetButton = NSButton(title: "Reset This Source", target: nil, action: nil)
+
+    private var currentGlobal = AppSettings.defaultGlobalSettings()
+    private var currentSettings = SourceIndicatorOverride()
+    private var currentUploadedAssets: [UploadedPNGAsset] = []
+    private var currentActiveSource: InputSourceState = .unknown
+    private var isExpanded = false
+    private var isSyncingUI = false
+
+    init(
+        source: InputSourceState,
+        title: String,
+        onUpdate: @escaping (@escaping (inout SourceIndicatorOverride) -> Void) -> Void
+    ) {
+        self.source = source
+        self.titleText = title
+        self.onUpdate = onUpdate
+        super.init()
+        buildUI()
+        wireActions()
+    }
+
+    func sync(
+        settings: SourceIndicatorOverride,
+        global: GlobalIndicatorSettings,
+        uploadedAssets: [UploadedPNGAsset]
+    ) {
+        currentGlobal = global
+        currentSettings = resolvedSettings(from: settings, global: global)
+        currentUploadedAssets = uploadedAssets
+
+        isSyncingUI = true
+        defer {
+            isSyncingUI = false
+            refreshHeader()
+            refreshSummary()
+            refreshAssetState()
+        }
+
+        showSwitch.state = currentSettings.isEnabled == true ? .on : .off
+        selectItem(stylePopup, representedValue: currentSettings.style?.rawValue ?? IndicatorStyle.ring.rawValue)
+        rebuildAssetPopup(selectedPath: currentSettings.customImagePath)
+        previewImageView.image = loadImage(at: currentSettings.customImagePath)
+        assetPathLabel.stringValue = assetDescription(for: currentSettings.customImagePath)
+        syncBadgeControls(with: currentSettings.generatedBadge)
+
+        let style = currentSettings.style ?? .ring
+        let size = normalizedSize(currentSettings.size ?? style.fallbackSize, style: style)
+        setSizeControls(to: size)
+
+        let opacity = clamp(currentSettings.opacity ?? 1.0, min: 0, max: 1)
+        opacitySlider.doubleValue = opacity
+        opacityValueLabel.stringValue = decimalString(opacity)
+
+        colorWell.color = (currentSettings.color ?? currentGlobal.colors.color(for: source)).nsColor
+    }
+
+    func setActiveSource(_ activeSource: InputSourceState) {
+        currentActiveSource = activeSource
+        refreshHeader()
+    }
+
+    private func buildUI() {
+        view.orientation = .vertical
+        view.alignment = .leading
+        view.spacing = 4
+        view.detachesHiddenViews = true
+        view.setContentHuggingPriority(.required, for: .vertical)
+
+        let header = NSStackView()
+        header.orientation = .horizontal
+        header.alignment = .centerY
+        header.spacing = 6
+
+        disclosureButton.setButtonType(.momentaryPushIn)
+        disclosureButton.isBordered = false
+        disclosureButton.font = .systemFont(ofSize: 12, weight: .semibold)
+
+        activeTag.font = .systemFont(ofSize: 9, weight: .bold)
+        activeTag.textColor = .white
+        activeTag.backgroundColor = .controlAccentColor
+        activeTag.drawsBackground = true
+        activeTag.alignment = .center
+        activeTag.isBezeled = false
+        activeTag.isEditable = false
+        activeTag.isHidden = true
+        activeTag.wantsLayer = true
+        activeTag.layer?.cornerRadius = 3
+
+        header.addArrangedSubview(disclosureButton)
+        header.addArrangedSubview(activeTag)
+        header.addArrangedSubview(NSView())
+
+        summaryLabel.font = .systemFont(ofSize: 11)
+        summaryLabel.textColor = .secondaryLabelColor
+        summaryLabel.maximumNumberOfLines = 2
+        summaryLabel.preferredMaxLayoutWidth = 390
+
+        detailStack.orientation = .vertical
+        detailStack.alignment = .leading
+        detailStack.spacing = 6
+        detailStack.edgeInsets = NSEdgeInsets(top: 4, left: 16, bottom: 4, right: 0)
+        detailStack.isHidden = true
+        detailStack.detachesHiddenViews = true
+        detailStack.setContentHuggingPriority(.required, for: .vertical)
+
+        stylePopup.translatesAutoresizingMaskIntoConstraints = false
+        stylePopup.widthAnchor.constraint(equalToConstant: PanelLayout.popupWidth).isActive = true
+
+        assetPopup.translatesAutoresizingMaskIntoConstraints = false
+        assetPopup.widthAnchor.constraint(equalToConstant: 180).isActive = true
+
+        previewImageView.translatesAutoresizingMaskIntoConstraints = false
+        previewImageView.widthAnchor.constraint(equalToConstant: 28).isActive = true
+        previewImageView.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        previewImageView.imageScaling = .scaleProportionallyUpOrDown
+
+        badgeTextField.translatesAutoresizingMaskIntoConstraints = false
+        badgeTextField.widthAnchor.constraint(equalToConstant: 92).isActive = true
+        badgeTextField.controlSize = .small
+        badgeTextField.font = .systemFont(ofSize: 12)
+        badgeTextField.focusRingType = .none
+
+        for colorWell in [badgeBackgroundWell, badgeTextWell] {
+            colorWell.translatesAutoresizingMaskIntoConstraints = false
+            colorWell.widthAnchor.constraint(equalToConstant: 32).isActive = true
+            colorWell.heightAnchor.constraint(equalToConstant: 22).isActive = true
+        }
+
+        badgeFontPopup.translatesAutoresizingMaskIntoConstraints = false
+        badgeFontPopup.widthAnchor.constraint(equalToConstant: 180).isActive = true
+
+        badgePreviewImageView.translatesAutoresizingMaskIntoConstraints = false
+        badgePreviewImageView.widthAnchor.constraint(equalToConstant: 42).isActive = true
+        badgePreviewImageView.heightAnchor.constraint(equalToConstant: 34).isActive = true
+        badgePreviewImageView.imageScaling = .scaleProportionallyUpOrDown
+
+        generateBadgeButton.bezelStyle = .rounded
+        generateBadgeButton.controlSize = .small
+
+        assetPathLabel.font = .systemFont(ofSize: 10)
+        assetPathLabel.textColor = .tertiaryLabelColor
+        assetPathLabel.lineBreakMode = .byTruncatingMiddle
+        assetPathLabel.maximumNumberOfLines = 2
+        assetPathLabel.preferredMaxLayoutWidth = 390
+
+        resetButton.bezelStyle = .rounded
+        resetButton.controlSize = .small
+        configureSizeValueField()
+
+        detailStack.addArrangedSubview(showSwitch)
+        detailStack.addArrangedSubview(PanelLayout.makeRow(label: "Style", content: stylePopup))
+        detailStack.addArrangedSubview(buildBadgeEditorRow())
+        detailStack.addArrangedSubview(buildBadgeColorRow())
+        detailStack.addArrangedSubview(PanelLayout.makeRow(label: "Badge Font", content: badgeFontPopup))
+        detailStack.addArrangedSubview(PanelLayout.makeSliderRow(
+            label: "Stroke Width",
+            slider: badgeStrokeWidthSlider,
+            valueLabel: badgeStrokeWidthValueLabel
+        ))
+        detailStack.addArrangedSubview(PanelLayout.makeSliderRow(
+            label: "Text Weight",
+            slider: badgeTextWeightSlider,
+            valueLabel: badgeTextWeightValueLabel
+        ))
+        detailStack.addArrangedSubview(PanelLayout.makeSliderRow(
+            label: "Corner Round",
+            slider: badgeCornerRadiusSlider,
+            valueLabel: badgeCornerRadiusValueLabel
+        ))
+        detailStack.addArrangedSubview(buildAssetRow())
+        detailStack.addArrangedSubview(assetPathLabel)
+        detailStack.addArrangedSubview(PanelLayout.makeSliderRow(label: "Size", slider: sizeSlider, valueLabel: sizeValueLabel))
+        detailStack.addArrangedSubview(PanelLayout.makeSliderRow(label: "Opacity", slider: opacitySlider, valueLabel: opacityValueLabel))
+        detailStack.addArrangedSubview(buildColorRow())
+        detailStack.addArrangedSubview(buildResetRow())
+
+        view.addArrangedSubview(header)
+        view.addArrangedSubview(summaryLabel)
+        view.addArrangedSubview(detailStack)
+
+        populateStylePopup()
+        populateFontPopup()
+        refreshHeader()
+        refreshSummary()
+    }
+
+    private func buildAssetRow() -> NSStackView {
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 6
+
+        row.addArrangedSubview(PanelLayout.makeLabel("Custom PNG"))
+        row.addArrangedSubview(assetPopup)
+        row.addArrangedSubview(previewImageView)
+        row.addArrangedSubview(uploadButton)
+        row.addArrangedSubview(clearButton)
+        return row
+    }
+
+    private func buildBadgeEditorRow() -> NSStackView {
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 6
+
+        row.addArrangedSubview(PanelLayout.makeLabel("Editable Badge"))
+        row.addArrangedSubview(badgeTextField)
+        row.addArrangedSubview(badgePreviewImageView)
+        row.addArrangedSubview(generateBadgeButton)
+        row.addArrangedSubview(NSView())
+        return row
+    }
+
+    private func buildBadgeColorRow() -> NSStackView {
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 6
+
+        row.addArrangedSubview(PanelLayout.makeLabel("Badge Colors"))
+        row.addArrangedSubview(PanelLayout.makeInlineLabel("BG"))
+        row.addArrangedSubview(badgeBackgroundWell)
+        row.addArrangedSubview(PanelLayout.makeInlineLabel("Text + Stroke"))
+        row.addArrangedSubview(badgeTextWell)
+        row.addArrangedSubview(NSView())
+        return row
+    }
+
+    private func buildColorRow() -> NSStackView {
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 8
+        row.addArrangedSubview(PanelLayout.makeLabel("Color"))
+        row.addArrangedSubview(colorWell)
+        row.addArrangedSubview(NSView())
+        return row
+    }
+
+    private func buildResetRow() -> NSStackView {
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 8
+        row.addArrangedSubview(resetButton)
+        row.addArrangedSubview(NSView())
+        return row
+    }
+
+    private func wireActions() {
+        disclosureButton.target = self
+        disclosureButton.action = #selector(toggleExpanded)
+
+        showSwitch.target = self
+        showSwitch.action = #selector(showChanged)
+
+        stylePopup.target = self
+        stylePopup.action = #selector(styleChanged)
+
+        assetPopup.target = self
+        assetPopup.action = #selector(assetChanged)
+
+        uploadButton.target = self
+        uploadButton.action = #selector(uploadPNG)
+
+        clearButton.target = self
+        clearButton.action = #selector(clearPNG)
+
+        badgeTextField.target = self
+        badgeTextField.action = #selector(badgeDraftChanged)
+        badgeTextField.delegate = self
+
+        for colorWell in [badgeBackgroundWell, badgeTextWell] {
+            colorWell.target = self
+            colorWell.action = #selector(badgeDraftChanged)
+        }
+
+        badgeFontPopup.target = self
+        badgeFontPopup.action = #selector(badgeDraftChanged)
+
+        for (slider, action) in [
+            (badgeStrokeWidthSlider, #selector(badgeDraftChanged)),
+            (badgeTextWeightSlider, #selector(badgeDraftChanged)),
+            (badgeCornerRadiusSlider, #selector(badgeDraftChanged))
+        ] {
+            slider.target = self
+            slider.action = action
+            slider.isContinuous = true
+        }
+
+        generateBadgeButton.target = self
+        generateBadgeButton.action = #selector(generateBadgePNG)
+
+        for (slider, action) in [
+            (sizeSlider, #selector(sizeChanged)),
+            (opacitySlider, #selector(opacityChanged))
+        ] {
+            slider.target = self
+            slider.action = action
+            slider.isContinuous = true
+        }
+
+        sizeValueLabel.target = self
+        sizeValueLabel.action = #selector(sizeTextChanged)
+        sizeValueLabel.delegate = self
+
+        colorWell.target = self
+        colorWell.action = #selector(colorChanged)
+
+        resetButton.target = self
+        resetButton.action = #selector(resetSource)
+    }
+
+    private func populateStylePopup() {
+        stylePopup.removeAllItems()
+
+        for style in IndicatorStyle.allCases {
+            let item = NSMenuItem(title: style.displayLabel, action: nil, keyEquivalent: "")
+            item.representedObject = style.rawValue
+            stylePopup.menu?.addItem(item)
+        }
+    }
+
+    private func populateFontPopup() {
+        badgeFontPopup.removeAllItems()
+
+        let systemItem = NSMenuItem(title: "System", action: nil, keyEquivalent: "")
+        systemItem.representedObject = ""
+        badgeFontPopup.menu?.addItem(systemItem)
+
+        let familyNames = NSFontManager.shared.availableFontFamilies.sorted {
+            $0.localizedCaseInsensitiveCompare($1) == .orderedAscending
+        }
+        for familyName in familyNames {
+            let item = NSMenuItem(title: familyName, action: nil, keyEquivalent: "")
+            item.representedObject = familyName
+            badgeFontPopup.menu?.addItem(item)
+        }
+    }
+
+    private func rebuildAssetPopup(selectedPath: String?) {
+        assetPopup.removeAllItems()
+
+        let emptyItem = NSMenuItem(title: "No Saved PNG", action: nil, keyEquivalent: "")
+        emptyItem.representedObject = ""
+        assetPopup.menu?.addItem(emptyItem)
+
+        let normalizedSelectedPath = normalizedPath(selectedPath)
+        let uploadedPaths = Set(currentUploadedAssets.map(\.path))
+
+        if let normalizedSelectedPath, !uploadedPaths.contains(normalizedSelectedPath) {
+            let currentTitle = "Current File: \(URL(fileURLWithPath: normalizedSelectedPath).lastPathComponent)"
+            let currentItem = NSMenuItem(title: currentTitle, action: nil, keyEquivalent: "")
+            currentItem.representedObject = normalizedSelectedPath
+            assetPopup.menu?.addItem(currentItem)
+        }
+
+        for asset in currentUploadedAssets {
+            let item = NSMenuItem(title: asset.displayName, action: nil, keyEquivalent: "")
+            item.representedObject = asset.path
+            assetPopup.menu?.addItem(item)
+        }
+
+        selectItem(assetPopup, representedValue: normalizedSelectedPath ?? "")
+    }
+
+    private func refreshHeader() {
+        let arrow = isExpanded ? "▾" : "▸"
+        disclosureButton.title = "\(arrow)  \(titleText)"
+        activeTag.isHidden = source != currentActiveSource
+    }
+
+    private func refreshSummary() {
+        guard let isEnabled = currentSettings.isEnabled else {
+            summaryLabel.stringValue = "설정값을 읽지 못했어"
+            return
+        }
+
+        guard let style = currentSettings.style else {
+            summaryLabel.stringValue = "스타일 설정이 비어 있어"
+            return
+        }
+
+        if !isEnabled || style == .none {
+            summaryLabel.stringValue = "Hidden"
+            return
+        }
+
+        let size = intString(currentSettings.size ?? style.fallbackSize)
+        let opacity = Int(((currentSettings.opacity ?? 1.0) * 100).rounded())
+        summaryLabel.stringValue = "\(style.displayLabel)  \(size)pt  \(opacity)%"
+    }
+
+    private func refreshAssetState() {
+        let hasImage = normalizedPath(currentSettings.customImagePath) != nil
+        previewImageView.alphaValue = hasImage ? 1 : 0.35
+        clearButton.isEnabled = hasImage
+    }
+
+    private func resolvedSettings(from raw: SourceIndicatorOverride, global: GlobalIndicatorSettings) -> SourceIndicatorOverride {
+        let defaults = AppSettings.defaultSourceSettings(for: source, global: global)
+        return SourceIndicatorOverride(
+            isOverrideEnabled: true,
+            isEnabled: raw.isEnabled ?? defaults.isEnabled,
+            style: raw.style ?? defaults.style,
+            customImagePath: normalizedPath(raw.customImagePath ?? defaults.customImagePath),
+            generatedBadge: raw.generatedBadge ?? defaults.generatedBadge,
+            size: raw.size ?? defaults.size,
+            opacity: raw.opacity ?? defaults.opacity,
+            color: raw.color ?? defaults.color
+        )
+    }
+
+    private func selectItem(_ popup: NSPopUpButton, representedValue: String) {
+        for item in popup.itemArray {
+            if (item.representedObject as? String) == representedValue {
+                popup.select(item)
+                return
+            }
+        }
+
+        popup.selectItem(at: 0)
+    }
+
+    private func loadImage(at path: String?) -> NSImage? {
+        guard let normalizedPath = normalizedPath(path) else { return nil }
+        return NSImage(contentsOfFile: normalizedPath)
+    }
+
+    private func syncBadgeControls(with badge: GeneratedIndicatorBadgeSettings?) {
+        let badge = (badge ?? GeneratedIndicatorBadgeSettings.defaultForSource(source)).normalized(for: source)
+        badgeTextField.stringValue = badge.text
+        badgeBackgroundWell.color = badge.backgroundColor.nsColor
+        badgeTextWell.color = badge.textColor.nsColor
+        selectItem(badgeFontPopup, representedValue: badge.fontName ?? "")
+        badgeStrokeWidthSlider.doubleValue = badge.strokeWidth
+        badgeStrokeWidthValueLabel.stringValue = intString(badge.strokeWidth)
+        badgeTextWeightSlider.doubleValue = badge.textWeight
+        badgeTextWeightValueLabel.stringValue = textWeightLabel(for: badge.textWeight)
+        badgeCornerRadiusSlider.doubleValue = badge.cornerRadius
+        badgeCornerRadiusValueLabel.stringValue = intString(badge.cornerRadius)
+        refreshBadgePreview()
+    }
+
+    private func currentBadgeDraft() -> GeneratedIndicatorBadgeSettings {
+        GeneratedIndicatorBadgeSettings(
+            text: badgeTextField.stringValue,
+            backgroundColor: IndicatorColor(nsColor: badgeBackgroundWell.color),
+            textColor: IndicatorColor(nsColor: badgeTextWell.color),
+            strokeWidth: badgeStrokeWidthSlider.doubleValue.rounded(),
+            textWeight: roundedTextWeight(badgeTextWeightSlider.doubleValue),
+            cornerRadius: badgeCornerRadiusSlider.doubleValue.rounded(),
+            fontName: normalizedPath(badgeFontPopup.selectedItem?.representedObject as? String)
+        )
+        .normalized(for: source)
+    }
+
+    private func refreshBadgePreview() {
+        let badge = currentBadgeDraft()
+        badgeStrokeWidthSlider.doubleValue = badge.strokeWidth
+        badgeStrokeWidthValueLabel.stringValue = intString(badge.strokeWidth)
+        badgeTextWeightSlider.doubleValue = badge.textWeight
+        badgeTextWeightValueLabel.stringValue = textWeightLabel(for: badge.textWeight)
+        badgeCornerRadiusSlider.doubleValue = badge.cornerRadius
+        badgeCornerRadiusValueLabel.stringValue = intString(badge.cornerRadius)
+        badgePreviewImageView.image = assetStore.makeBadgePreview(badge, source: source)
+    }
+
+    private func assetDescription(for path: String?) -> String {
+        guard let normalizedPath = normalizedPath(path) else {
+            return "저장된 PNG를 고르거나, 위에서 badge를 생성하거나, 직접 PNG를 업로드해."
+        }
+
+        if assetStore.containsImportedAsset(path: normalizedPath) {
+            let fileName = URL(fileURLWithPath: normalizedPath).lastPathComponent
+            if fileName.hasPrefix("editable-badge-") {
+                return "Generated: \(fileName)"
+            }
+
+            return "Saved: \(fileName)"
+        }
+
+        return normalizedPath
+    }
+
+    private func normalizedPath(_ path: String?) -> String? {
+        guard let trimmed = path?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+
+        return trimmed
+    }
+
+    private func intString(_ value: Double) -> String {
+        String(Int(value.rounded()))
+    }
+
+    private func decimalString(_ value: Double) -> String {
+        String(format: "%.2f", value)
+    }
+
+    private func roundedTextWeight(_ value: Double) -> Double {
+        (clamp(value, min: -0.8, max: 0.8) * 10).rounded() / 10
+    }
+
+    private func textWeightLabel(for value: Double) -> String {
+        let roundedValue = roundedTextWeight(value)
+        if roundedValue <= -0.4 {
+            return "Light"
+        }
+        if roundedValue >= 0.5 {
+            return "Bold"
+        }
+        if roundedValue >= 0.2 {
+            return "Medium"
+        }
+        return "Regular"
+    }
+
+    private func selectedStyle() -> IndicatorStyle {
+        IndicatorStyle(rawValue: stylePopup.selectedItem?.representedObject as? String ?? "") ?? .ring
+    }
+
+    private func clamp(_ value: Double, min lowerBound: Double, max upperBound: Double) -> Double {
+        Swift.min(Swift.max(value, lowerBound), upperBound)
+    }
+
+    private func normalizedSize(_ size: Double, style: IndicatorStyle) -> Double {
+        IndicatorSizePolicy.normalized(size, fallback: style.fallbackSize)
+    }
+
+    private func setSizeControls(to size: Double) {
+        sizeSlider.minValue = IndicatorSizePolicy.minimum
+        sizeSlider.maxValue = max(IndicatorSizePolicy.sliderMaximum, size)
+        sizeSlider.doubleValue = size
+        sizeValueLabel.stringValue = intString(size)
+    }
+
+    private func configureSizeValueField() {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.allowsFloats = false
+        formatter.minimum = NSNumber(value: IndicatorSizePolicy.minimum)
+        formatter.usesGroupingSeparator = false
+
+        sizeValueLabel.formatter = formatter
+        sizeValueLabel.isEditable = true
+        sizeValueLabel.isSelectable = true
+        sizeValueLabel.isBezeled = true
+        sizeValueLabel.drawsBackground = true
+        sizeValueLabel.controlSize = .small
+        sizeValueLabel.focusRingType = .none
+    }
+
+    private func commitSize(_ value: Double) {
+        onUpdate { settings in
+            settings.isOverrideEnabled = true
+            settings.size = value
+        }
+    }
+
+    private func presentError(title: String, message: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.alertStyle = .warning
+        alert.runModal()
+    }
+
+    @objc private func toggleExpanded() {
+        isExpanded.toggle()
+        detailStack.isHidden = !isExpanded
+        refreshHeader()
+        DispatchQueue.main.async { [weak self] in
+            self?.onLayoutChanged?()
+        }
+    }
+
+    @objc private func showChanged() {
+        guard !isSyncingUI else { return }
+        onUpdate { settings in
+            settings.isOverrideEnabled = true
+            settings.isEnabled = self.showSwitch.state == .on
+        }
+    }
+
+    @objc private func styleChanged() {
+        guard
+            !isSyncingUI,
+            let rawValue = stylePopup.selectedItem?.representedObject as? String,
+            let style = IndicatorStyle(rawValue: rawValue)
+        else {
+            return
+        }
+
+        onUpdate { settings in
+            settings.isOverrideEnabled = true
+            settings.style = style
+
+            if style != .customImage, settings.customImagePath == nil {
+                settings.customImagePath = nil
+            }
+        }
+    }
+
+    @objc private func assetChanged() {
+        guard !isSyncingUI else { return }
+        let selectedPath = normalizedPath(assetPopup.selectedItem?.representedObject as? String)
+
+        onUpdate { settings in
+            settings.isOverrideEnabled = true
+            settings.customImagePath = selectedPath
+
+            if selectedPath != nil {
+                settings.style = .customImage
+            } else if settings.style == .customImage {
+                settings.style = .ring
+            }
+        }
+    }
+
+    @objc private func uploadPNG() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.png]
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        do {
+            let asset = try assetStore.importPNG(from: url)
+            onUpdate { settings in
+                settings.isOverrideEnabled = true
+                settings.style = .customImage
+                settings.customImagePath = asset.path
+            }
+        } catch {
+            presentError(title: "PNG 업로드 실패", message: error.localizedDescription)
+        }
+    }
+
+    @objc private func clearPNG() {
+        guard !isSyncingUI else { return }
+
+        onUpdate { settings in
+            settings.customImagePath = nil
+
+            if settings.style == .customImage {
+                settings.style = .ring
+            }
+        }
+    }
+
+    @objc private func badgeDraftChanged() {
+        guard !isSyncingUI else { return }
+        refreshBadgePreview()
+    }
+
+    @objc private func generateBadgePNG() {
+        guard !isSyncingUI else { return }
+
+        let badge = currentBadgeDraft()
+        do {
+            let asset = try assetStore.generateBadgePNG(badge, source: source)
+            onUpdate { settings in
+                settings.isOverrideEnabled = true
+                settings.style = .customImage
+                settings.customImagePath = asset.path
+                settings.generatedBadge = badge
+            }
+        } catch {
+            presentError(title: "Indicator 생성 실패", message: error.localizedDescription)
+        }
+    }
+
+    @objc private func sizeChanged() {
+        guard !isSyncingUI else { return }
+        let value = normalizedSize(sizeSlider.doubleValue.rounded(), style: selectedStyle())
+        setSizeControls(to: value)
+        commitSize(value)
+    }
+
+    @objc private func sizeTextChanged() {
+        guard !isSyncingUI else { return }
+
+        let style = selectedStyle()
+        let fallbackSize = currentSettings.size ?? style.fallbackSize
+        let trimmedValue = sizeValueLabel.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard let rawValue = Double(trimmedValue), rawValue.isFinite else {
+            setSizeControls(to: normalizedSize(fallbackSize, style: style))
+            return
+        }
+
+        let value = normalizedSize(rawValue.rounded(), style: style)
+        setSizeControls(to: value)
+        commitSize(value)
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        if obj.object as? NSTextField === sizeValueLabel {
+            sizeTextChanged()
+            return
+        }
+
+        if obj.object as? NSTextField === badgeTextField {
+            refreshBadgePreview()
+        }
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        guard obj.object as? NSTextField === badgeTextField else { return }
+        refreshBadgePreview()
+    }
+
+    @objc private func opacityChanged() {
+        guard !isSyncingUI else { return }
+        let value = clamp(opacitySlider.doubleValue, min: 0, max: 1)
+        opacityValueLabel.stringValue = decimalString(value)
+
+        onUpdate { settings in
+            settings.isOverrideEnabled = true
+            settings.opacity = value
+        }
+    }
+
+    @objc private func colorChanged() {
+        guard !isSyncingUI else { return }
+
+        onUpdate { settings in
+            settings.isOverrideEnabled = true
+            settings.color = IndicatorColor(nsColor: self.colorWell.color)
+        }
+    }
+
+    @objc private func resetSource() {
+        onUpdate { settings in
+            settings = AppSettings.defaultSourceSettings(for: self.source, global: self.currentGlobal)
+        }
+    }
+}
+
+final class ControlPanelController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate {
     var onQuit: (() -> Void)?
+    var onOpenDisplayIndicatorLayout: (() -> Void)?
+    var onRequestKeyboardAccess: (() -> Void)?
+    var onWindowWillClose: (() -> Void)?
 
-    private let stateLabel = NSTextField(labelWithString: "State: --")
-    private let sourceLabel = NSTextField(labelWithString: "Source: --")
-    private let overlayLabel = NSTextField(labelWithString: "Overlay: A / Display Panels")
+    private let settingsStore = SettingsStore.shared
+    private let imageAssetStore = ImageAssetStore.shared
+
+    private let statusLabel = NSTextField(labelWithString: "")
+    private let effectiveLabel = NSTextField(labelWithString: "")
+    private let infoLabel = NSTextField(wrappingLabelWithString: "Global Appearance로 공통 크기/투명도를 한 번에 맞추고, 아래에서는 언어별 이미지/색상을 따로 다듬을 수 있어.")
+    private weak var scrollViewRef: NSScrollView?
+    private weak var documentViewRef: NSView?
+    private weak var rootStackRef: NSStackView?
+
+    private let masterSwitch = NSButton(checkboxWithTitle: "Show Indicator", target: nil, action: nil)
+    private let menuBarSwitch = NSButton(checkboxWithTitle: "Show Menu Bar Icon", target: nil, action: nil)
+    private let dockIndicatorSwitch = NSButton(checkboxWithTitle: "Show Display Indicators", target: nil, action: nil)
+    private let alwaysShowSwitch = NSButton(checkboxWithTitle: "Always Show Indicator", target: nil, action: nil)
+    private let shortcutButton = NSButton(title: KeyboardShortcut.defaultAlwaysShowToggle.displayLabel, target: nil, action: nil)
+    private let dockIdleSlider = NSSlider(value: 5, minValue: 0, maxValue: 30, target: nil, action: nil)
+    private let dockIdleValueLabel = NSTextField(labelWithString: "5s")
+    private let displayIndicatorCountLabel = NSTextField(labelWithString: "")
+    private let globalSizeSlider = NSSlider(
+        value: 18,
+        minValue: IndicatorSizePolicy.minimum,
+        maxValue: IndicatorSizePolicy.sliderMaximum,
+        target: nil,
+        action: nil
+    )
+    private let globalSizeValueLabel = NSTextField(string: "18")
+    private let globalOpacitySlider = NSSlider(value: 1.0, minValue: 0, maxValue: 1, target: nil, action: nil)
+    private let globalOpacityValueLabel = NSTextField(labelWithString: "1.00")
+    private let addDisplayIndicatorButton = NSButton(title: "Add Display Indicator", target: nil, action: nil)
+    private let openDisplayIndicatorLayoutButton = NSButton(title: "Open Indicator Layout Window", target: nil, action: nil)
+    private let resetDisplayIndicatorsButton = NSButton(title: "Reset to One Indicator", target: nil, action: nil)
+    private let keyboardAccessInfoLabel = NSTextField(wrappingLabelWithString: "Keyboard input in other apps needs macOS Accessibility access.")
+    private let requestKeyboardAccessButton = NSButton(title: "Request Keyboard Access", target: nil, action: nil)
+    private let resetAllButton = NSButton(title: "Reset All Sources", target: nil, action: nil)
+
+    private lazy var koreanSection = SourceWorkspaceSection(source: .korean, title: "Korean") { [weak self] mutate in
+        self?.settingsStore.updateOverride(for: .korean, mutate)
+    }
+    private lazy var englishSection = SourceWorkspaceSection(source: .english, title: "English") { [weak self] mutate in
+        self?.settingsStore.updateOverride(for: .english, mutate)
+    }
+    private lazy var unknownSection = SourceWorkspaceSection(source: .unknown, title: "Other") { [weak self] mutate in
+        self?.settingsStore.updateOverride(for: .unknown, mutate)
+    }
+
+    private var settingsObserver: NSObjectProtocol?
+    private var foregroundWorkItems: [DispatchWorkItem] = []
+    private var shortcutCaptureMonitor: Any?
+    private var isSyncingUI = false
+    private var currentSnapshot = InputSourceSnapshot.unknown
 
     init() {
-        let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 260, height: 126),
-            styleMask: [.titled, .closable, .utilityWindow],
+        let panel = ControlPanelWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 520, height: 760),
+            styleMask: [.titled, .closable, .resizable, .miniaturizable],
             backing: .buffered,
             defer: false
         )
-
-        panel.title = "InputAwareness"
-        panel.isFloatingPanel = true
-        panel.level = .floating
+        panel.title = "울트라돌멩의 인풋소스인디케이터 설정"
+        panel.level = .normal
         panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.collectionBehavior = [.moveToActiveSpace]
         panel.center()
 
         super.init(window: panel)
-        configureUI()
+        panel.delegate = self
+        buildPanel()
+        configureLayoutCallbacks()
+        wireActions()
+        bindSettings()
+        syncUI(from: settingsStore.settings)
+    }
+
+    deinit {
+        if let settingsObserver {
+            NotificationCenter.default.removeObserver(settingsObserver)
+        }
+        cancelForegroundWorkItems()
+        stopCapturingShortcut()
     }
 
     @available(*, unavailable)
@@ -32,64 +976,615 @@ final class ControlPanelController: NSWindowController {
 
     func showIfNeeded() {
         guard let window else { return }
+
+        cancelForegroundWorkItems()
+        NSApp.setActivationPolicy(.accessory)
+
         if !window.isVisible {
             showWindow(nil)
         }
-        NSApp.activate(ignoringOtherApps: true)
+
+        window.level = .normal
+        window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        adjustWindowToContent(animated: false)
+        bringSettingsWindowToFront()
+        scheduleForegroundPass(after: 0.12)
+        scheduleForegroundPass(after: 0.35)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        cancelForegroundWorkItems()
+        hideDockIconSoon()
+        onWindowWillClose?()
     }
 
     func update(snapshot: InputSourceSnapshot) {
-        stateLabel.stringValue = "State: \(snapshot.state.displayLabel)"
-        sourceLabel.stringValue = "Source: \(snapshot.localizedName)"
+        currentSnapshot = snapshot
+        statusLabel.stringValue = "\(snapshot.state.displayLabel)  \(snapshot.localizedName)"
+        effectiveLabel.stringValue = effectiveSummary(settingsStore.effectiveSettings(for: snapshot.state))
+        koreanSection.setActiveSource(snapshot.state)
+        englishSection.setActiveSource(snapshot.state)
+        unknownSection.setActiveSource(snapshot.state)
     }
 
-    private func configureUI() {
+    private func buildPanel() {
         guard let contentView = window?.contentView else { return }
 
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 10
-        stack.translatesAutoresizingMaskIntoConstraints = false
+        let scrollView = NSScrollView()
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.drawsBackground = false
+        scrollView.hasVerticalScroller = true
+        scrollView.autohidesScrollers = true
+        scrollView.borderType = .noBorder
 
-        let titleLabel = NSTextField(labelWithString: "InputAwareness Control")
-        titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        let documentView = NSView()
+        documentView.translatesAutoresizingMaskIntoConstraints = false
 
-        stateLabel.font = .systemFont(ofSize: 12, weight: .medium)
-        sourceLabel.font = .systemFont(ofSize: 11)
-        sourceLabel.textColor = .secondaryLabelColor
-        overlayLabel.font = .systemFont(ofSize: 11)
-        overlayLabel.textColor = .secondaryLabelColor
+        let root = NSStackView()
+        root.orientation = .vertical
+        root.alignment = .leading
+        root.spacing = 10
+        root.translatesAutoresizingMaskIntoConstraints = false
+        root.setContentHuggingPriority(.required, for: .vertical)
 
-        let buttonRow = NSStackView()
-        buttonRow.orientation = .horizontal
-        buttonRow.alignment = .centerY
-        buttonRow.spacing = 8
+        scrollViewRef = scrollView
+        documentViewRef = documentView
+        rootStackRef = root
+
+        statusLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+
+        effectiveLabel.font = .systemFont(ofSize: 11)
+        effectiveLabel.textColor = .secondaryLabelColor
+
+        infoLabel.font = .systemFont(ofSize: 10)
+        infoLabel.textColor = .tertiaryLabelColor
+        infoLabel.preferredMaxLayoutWidth = 430
+        configureGlobalSizeValueField()
+
+        root.addArrangedSubview(statusLabel)
+        root.addArrangedSubview(effectiveLabel)
+        root.addArrangedSubview(infoLabel)
+        root.addArrangedSubview(PanelLayout.makeSeparator())
+        let (appBox, appStack) = PanelLayout.makeSectionBox(title: "App")
+
+        appStack.addArrangedSubview(masterSwitch)
+        appStack.addArrangedSubview(menuBarSwitch)
+        appStack.addArrangedSubview(dockIndicatorSwitch)
+        appStack.addArrangedSubview(alwaysShowSwitch)
+        appStack.addArrangedSubview(PanelLayout.makeRow(label: "Toggle Shortcut", content: shortcutButton))
+        appStack.addArrangedSubview(PanelLayout.makeSliderRow(label: "Dock Idle", slider: dockIdleSlider, valueLabel: dockIdleValueLabel))
+
+        displayIndicatorCountLabel.font = .systemFont(ofSize: 11)
+        displayIndicatorCountLabel.textColor = .secondaryLabelColor
+        appStack.addArrangedSubview(displayIndicatorCountLabel)
+
+        let dockButtons = NSStackView()
+        dockButtons.orientation = .horizontal
+        dockButtons.alignment = .centerY
+        dockButtons.spacing = 8
+        dockButtons.addArrangedSubview(addDisplayIndicatorButton)
+        dockButtons.addArrangedSubview(openDisplayIndicatorLayoutButton)
+        dockButtons.addArrangedSubview(resetDisplayIndicatorsButton)
+        dockButtons.addArrangedSubview(NSView())
+        appStack.addArrangedSubview(dockButtons)
+
+        keyboardAccessInfoLabel.font = .systemFont(ofSize: 10)
+        keyboardAccessInfoLabel.textColor = .tertiaryLabelColor
+        keyboardAccessInfoLabel.maximumNumberOfLines = 2
+        keyboardAccessInfoLabel.preferredMaxLayoutWidth = 390
+        appStack.addArrangedSubview(keyboardAccessInfoLabel)
+
+        requestKeyboardAccessButton.bezelStyle = .rounded
+        requestKeyboardAccessButton.controlSize = .small
+        appStack.addArrangedSubview(requestKeyboardAccessButton)
+
+        let appButtons = NSStackView()
+        appButtons.orientation = .horizontal
+        appButtons.alignment = .centerY
+        appButtons.spacing = 8
+
+        resetAllButton.bezelStyle = .rounded
+        resetAllButton.controlSize = .small
 
         let quitButton = NSButton(title: "Quit", target: self, action: #selector(handleQuit))
         quitButton.bezelStyle = .rounded
+        quitButton.controlSize = .small
 
-        buttonRow.addArrangedSubview(NSView())
-        buttonRow.addArrangedSubview(quitButton)
+        appButtons.addArrangedSubview(resetAllButton)
+        appButtons.addArrangedSubview(NSView())
+        appButtons.addArrangedSubview(quitButton)
+        appStack.addArrangedSubview(appButtons)
 
-        stack.addArrangedSubview(titleLabel)
-        stack.addArrangedSubview(stateLabel)
-        stack.addArrangedSubview(sourceLabel)
-        stack.addArrangedSubview(overlayLabel)
-        stack.addArrangedSubview(buttonRow)
+        root.addArrangedSubview(appBox)
+        root.addArrangedSubview(PanelLayout.makeSeparator())
 
-        contentView.addSubview(stack)
+        let (appearanceBox, appearanceStack) = PanelLayout.makeSectionBox(title: "Global Appearance")
+        appearanceStack.addArrangedSubview(PanelLayout.makeSliderRow(
+            label: "Size",
+            slider: globalSizeSlider,
+            valueLabel: globalSizeValueLabel
+        ))
+        appearanceStack.addArrangedSubview(PanelLayout.makeSliderRow(
+            label: "Opacity",
+            slider: globalOpacitySlider,
+            valueLabel: globalOpacityValueLabel
+        ))
+        root.addArrangedSubview(appearanceBox)
+        root.addArrangedSubview(PanelLayout.makeSeparator())
+
+        let sourceHeader = NSTextField(labelWithString: "Per-Language Workspace")
+        sourceHeader.font = .systemFont(ofSize: 12, weight: .semibold)
+        root.addArrangedSubview(sourceHeader)
+        root.addArrangedSubview(koreanSection.view)
+        root.addArrangedSubview(PanelLayout.makeSeparator())
+        root.addArrangedSubview(englishSection.view)
+        root.addArrangedSubview(PanelLayout.makeSeparator())
+        root.addArrangedSubview(unknownSection.view)
+
+        documentView.addSubview(root)
+        scrollView.documentView = documentView
+        contentView.addSubview(scrollView)
 
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 16),
-            stack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -16),
-            stack.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 16),
-            stack.bottomAnchor.constraint(lessThanOrEqualTo: contentView.bottomAnchor, constant: -16),
+            scrollView.topAnchor.constraint(equalTo: contentView.topAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
+
+            documentView.topAnchor.constraint(equalTo: scrollView.contentView.topAnchor),
+            documentView.leadingAnchor.constraint(equalTo: scrollView.contentView.leadingAnchor),
+            documentView.trailingAnchor.constraint(equalTo: scrollView.contentView.trailingAnchor),
+            documentView.bottomAnchor.constraint(equalTo: scrollView.contentView.bottomAnchor),
+            documentView.widthAnchor.constraint(equalTo: scrollView.contentView.widthAnchor),
+
+            root.topAnchor.constraint(equalTo: documentView.topAnchor, constant: 14),
+            root.leadingAnchor.constraint(equalTo: documentView.leadingAnchor, constant: 16),
+            root.trailingAnchor.constraint(equalTo: documentView.trailingAnchor, constant: -16),
+            root.bottomAnchor.constraint(equalTo: documentView.bottomAnchor, constant: -14),
         ])
     }
 
-    @objc
-    private func handleQuit() {
+    private func wireActions() {
+        masterSwitch.target = self
+        masterSwitch.action = #selector(masterChanged)
+
+        menuBarSwitch.target = self
+        menuBarSwitch.action = #selector(menuBarVisibilityChanged)
+
+        dockIndicatorSwitch.target = self
+        dockIndicatorSwitch.action = #selector(dockIndicatorVisibilityChanged)
+
+        alwaysShowSwitch.target = self
+        alwaysShowSwitch.action = #selector(alwaysShowChanged)
+
+        shortcutButton.target = self
+        shortcutButton.action = #selector(beginShortcutCapture)
+        shortcutButton.bezelStyle = .rounded
+        shortcutButton.controlSize = .small
+
+        dockIdleSlider.target = self
+        dockIdleSlider.action = #selector(dockIdleChanged)
+        dockIdleSlider.isContinuous = true
+
+        globalSizeSlider.target = self
+        globalSizeSlider.action = #selector(globalSizeChanged)
+        globalSizeSlider.isContinuous = true
+
+        globalSizeValueLabel.target = self
+        globalSizeValueLabel.action = #selector(globalSizeTextChanged)
+        globalSizeValueLabel.delegate = self
+
+        globalOpacitySlider.target = self
+        globalOpacitySlider.action = #selector(globalOpacityChanged)
+        globalOpacitySlider.isContinuous = true
+
+        addDisplayIndicatorButton.target = self
+        addDisplayIndicatorButton.action = #selector(addDisplayIndicator)
+
+        openDisplayIndicatorLayoutButton.target = self
+        openDisplayIndicatorLayoutButton.action = #selector(openDisplayIndicatorLayout)
+
+        resetDisplayIndicatorsButton.target = self
+        resetDisplayIndicatorsButton.action = #selector(resetDisplayIndicators)
+
+        requestKeyboardAccessButton.target = self
+        requestKeyboardAccessButton.action = #selector(requestKeyboardAccess)
+
+        resetAllButton.target = self
+        resetAllButton.action = #selector(resetAll)
+    }
+
+    private func bindSettings() {
+        settingsObserver = NotificationCenter.default.addObserver(
+            forName: .inputAwarenessSettingsDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.syncUI(from: self.settingsStore.settings)
+            self.adjustWindowToContent(animated: self.window?.isVisible == true)
+        }
+    }
+
+    private func syncUI(from settings: AppSettings) {
+        isSyncingUI = true
+        defer { isSyncingUI = false }
+
+        masterSwitch.state = settings.global.masterEnabled ? .on : .off
+        menuBarSwitch.state = settings.global.showsMenuBarIcon ? .on : .off
+        dockIndicatorSwitch.state = settings.global.showsDockIndicator ? .on : .off
+        alwaysShowSwitch.state = settings.global.alwaysShowsDockIndicator ? .on : .off
+        shortcutButton.title = settings.global.alwaysShowToggleShortcut.displayLabel
+        dockIdleSlider.doubleValue = settings.global.dockIndicatorIdleSeconds
+        dockIdleValueLabel.stringValue = dockIdleLabel(for: settings.global.dockIndicatorIdleSeconds)
+        displayIndicatorCountLabel.stringValue = "Display indicators: \(settings.global.displayIndicators.count)"
+        setGlobalSizeControls(to: settings.global.size)
+        globalOpacitySlider.doubleValue = min(max(settings.global.opacity, 0), 1)
+        globalOpacityValueLabel.stringValue = decimalLabel(for: settings.global.opacity)
+
+        let uploadedAssets = imageAssetStore.listAssets()
+        effectiveLabel.stringValue = effectiveSummary(settings.resolvedIndicatorSettings(for: currentSnapshot.state))
+
+        koreanSection.sync(settings: settings.perSource.korean, global: settings.global, uploadedAssets: uploadedAssets)
+        englishSection.sync(settings: settings.perSource.english, global: settings.global, uploadedAssets: uploadedAssets)
+        unknownSection.sync(settings: settings.perSource.unknown, global: settings.global, uploadedAssets: uploadedAssets)
+
+        koreanSection.setActiveSource(currentSnapshot.state)
+        englishSection.setActiveSource(currentSnapshot.state)
+        unknownSection.setActiveSource(currentSnapshot.state)
+    }
+
+    private func configureLayoutCallbacks() {
+        let callback: () -> Void = { [weak self] in
+            guard let self else { return }
+            self.adjustWindowToContent(animated: true)
+        }
+
+        koreanSection.onLayoutChanged = callback
+        englishSection.onLayoutChanged = callback
+        unknownSection.onLayoutChanged = callback
+    }
+
+    private func adjustWindowToContent(animated: Bool) {
+        guard
+            let window,
+            let contentView = window.contentView,
+            let scrollView = scrollViewRef,
+            let rootStack = rootStackRef
+        else {
+            return
+        }
+
+        contentView.layoutSubtreeIfNeeded()
+        scrollView.layoutSubtreeIfNeeded()
+        rootStack.layoutSubtreeIfNeeded()
+
+        let desiredDocumentHeight = rootStack.fittingSize.height + 28
+        let currentContentRect = window.contentRect(forFrameRect: window.frame)
+        let titleBarHeight = window.frame.height - currentContentRect.height
+        let visibleFrame = window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let minContentHeight: CGFloat = 320
+        let maxContentHeight = max(minContentHeight, visibleFrame.height * 0.82 - titleBarHeight)
+        let targetContentHeight = min(max(desiredDocumentHeight, minContentHeight), maxContentHeight)
+
+        scrollView.hasVerticalScroller = desiredDocumentHeight > maxContentHeight + 1
+
+        var targetFrame = window.frame
+        let targetContentRect = NSRect(
+            x: 0,
+            y: 0,
+            width: currentContentRect.width,
+            height: targetContentHeight
+        )
+        let frameForContent = window.frameRect(forContentRect: targetContentRect)
+        targetFrame.origin.y += targetFrame.height - frameForContent.height
+        targetFrame.size.height = frameForContent.height
+
+        guard abs(targetFrame.height - window.frame.height) > 0.5 else { return }
+        window.setFrame(targetFrame, display: true, animate: animated)
+    }
+
+    private func effectiveSummary(_ resolved: ResolvedIndicatorSettings) -> String {
+        if !resolved.masterEnabled {
+            return "Indicator off"
+        }
+
+        if !resolved.sourceEnabled {
+            return "Source off"
+        }
+
+        if resolved.style == .none {
+            return "Style: None (hidden)"
+        }
+
+        return "\(resolved.style.displayLabel)  \(Int(resolved.size.rounded()))pt  \(Int((resolved.opacity * 100).rounded()))%"
+    }
+
+    private func configureGlobalSizeValueField() {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.allowsFloats = false
+        formatter.minimum = NSNumber(value: IndicatorSizePolicy.minimum)
+        formatter.usesGroupingSeparator = false
+
+        globalSizeValueLabel.formatter = formatter
+        globalSizeValueLabel.isEditable = true
+        globalSizeValueLabel.isSelectable = true
+        globalSizeValueLabel.isBezeled = true
+        globalSizeValueLabel.drawsBackground = true
+        globalSizeValueLabel.controlSize = .small
+        globalSizeValueLabel.focusRingType = .none
+    }
+
+    private func setGlobalSizeControls(to size: Double) {
+        let normalizedSize = IndicatorSizePolicy.normalized(
+            size,
+            fallback: settingsStore.settings.global.style.fallbackSize
+        )
+        globalSizeSlider.minValue = IndicatorSizePolicy.minimum
+        globalSizeSlider.maxValue = max(IndicatorSizePolicy.sliderMaximum, normalizedSize)
+        globalSizeSlider.doubleValue = normalizedSize
+        globalSizeValueLabel.stringValue = String(Int(normalizedSize.rounded()))
+    }
+
+    private func decimalLabel(for value: Double) -> String {
+        String(format: "%.2f", min(max(value, 0), 1))
+    }
+
+    private func applyGlobalAppearance(size: Double? = nil, opacity: Double? = nil) {
+        settingsStore.update { settings in
+            if let size {
+                settings.global.size = size
+            }
+
+            if let opacity {
+                settings.global.opacity = min(max(opacity, 0), 1)
+            }
+
+            for source in InputSourceState.allCases {
+                var sourceSettings = settings.perSource[source]
+                sourceSettings.isOverrideEnabled = true
+
+                if let size {
+                    sourceSettings.size = size
+                }
+
+                if let opacity {
+                    sourceSettings.opacity = min(max(opacity, 0), 1)
+                }
+
+                settings.perSource[source] = sourceSettings
+            }
+        }
+    }
+
+    @objc private func masterChanged() {
+        guard !isSyncingUI else { return }
+        settingsStore.updateGlobal { global in
+            global.masterEnabled = self.masterSwitch.state == .on
+        }
+    }
+
+    @objc private func menuBarVisibilityChanged() {
+        guard !isSyncingUI else { return }
+        settingsStore.updateGlobal { global in
+            global.showsMenuBarIcon = self.menuBarSwitch.state == .on
+        }
+    }
+
+    @objc private func dockIndicatorVisibilityChanged() {
+        guard !isSyncingUI else { return }
+        settingsStore.updateGlobal { global in
+            global.showsDockIndicator = self.dockIndicatorSwitch.state == .on
+            if !global.showsDockIndicator {
+                global.alwaysShowsDockIndicator = false
+            }
+        }
+    }
+
+    @objc private func alwaysShowChanged() {
+        guard !isSyncingUI else { return }
+        settingsStore.updateGlobal { global in
+            global.alwaysShowsDockIndicator = self.alwaysShowSwitch.state == .on
+            if global.alwaysShowsDockIndicator {
+                global.showsDockIndicator = true
+            }
+        }
+    }
+
+    @objc private func dockIdleChanged() {
+        guard !isSyncingUI else { return }
+        let seconds = dockIdleSlider.doubleValue.rounded()
+        dockIdleSlider.doubleValue = seconds
+        dockIdleValueLabel.stringValue = dockIdleLabel(for: seconds)
+        settingsStore.updateGlobal { global in
+            global.dockIndicatorIdleSeconds = seconds
+        }
+    }
+
+    @objc private func globalSizeChanged() {
+        guard !isSyncingUI else { return }
+        let value = IndicatorSizePolicy.normalized(
+            globalSizeSlider.doubleValue.rounded(),
+            fallback: settingsStore.settings.global.style.fallbackSize
+        )
+        setGlobalSizeControls(to: value)
+        applyGlobalAppearance(size: value)
+    }
+
+    @objc private func globalSizeTextChanged() {
+        guard !isSyncingUI else { return }
+
+        let fallbackSize = settingsStore.settings.global.size
+        let trimmedValue = globalSizeValueLabel.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let rawValue = Double(trimmedValue), rawValue.isFinite else {
+            setGlobalSizeControls(to: fallbackSize)
+            return
+        }
+
+        let value = IndicatorSizePolicy.normalized(
+            rawValue.rounded(),
+            fallback: settingsStore.settings.global.style.fallbackSize
+        )
+        setGlobalSizeControls(to: value)
+        applyGlobalAppearance(size: value)
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        guard obj.object as? NSTextField === globalSizeValueLabel else { return }
+        globalSizeTextChanged()
+    }
+
+    @objc private func globalOpacityChanged() {
+        guard !isSyncingUI else { return }
+        let value = min(max(globalOpacitySlider.doubleValue, 0), 1)
+        globalOpacityValueLabel.stringValue = decimalLabel(for: value)
+        applyGlobalAppearance(opacity: value)
+    }
+
+    @objc private func beginShortcutCapture() {
+        stopCapturingShortcut()
+        shortcutButton.title = "Press shortcut..."
+
+        shortcutCaptureMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+
+            if event.keyCode == UInt16(kVK_Escape) {
+                self.stopCapturingShortcut()
+                self.shortcutButton.title = self.settingsStore.settings.global.alwaysShowToggleShortcut.displayLabel
+                return nil
+            }
+
+            guard let shortcut = self.shortcut(from: event) else {
+                self.shortcutButton.title = "Use 2 modifiers + key"
+                return nil
+            }
+
+            self.stopCapturingShortcut()
+            self.shortcutButton.title = shortcut.displayLabel
+            self.settingsStore.updateGlobal { global in
+                global.alwaysShowToggleShortcut = shortcut
+            }
+            return nil
+        }
+    }
+
+    @objc private func addDisplayIndicator() {
+        settingsStore.updateGlobal { global in
+            global.showsDockIndicator = true
+            global.displayIndicators.append(.centeredDefault())
+        }
+    }
+
+    @objc private func openDisplayIndicatorLayout() {
+        onOpenDisplayIndicatorLayout?()
+    }
+
+    @objc private func resetDisplayIndicators() {
+        settingsStore.updateGlobal { global in
+            global.displayIndicators = [.defaultBottomLeft()]
+        }
+    }
+
+    @objc private func requestKeyboardAccess() {
+        onRequestKeyboardAccess?()
+    }
+
+    @objc private func resetAll() {
+        settingsStore.resetToDefaults()
+    }
+
+    @objc private func handleQuit() {
         onQuit?()
+    }
+
+    private func hideDockIconSoon() {
+        guard ProcessInfo.processInfo.environment["INPUT_AWARENESS_FORCE_REGULAR"] != "1" else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard self?.window != nil else { return }
+            NSApp.setActivationPolicy(.accessory)
+        }
+    }
+
+    private func bringSettingsWindowToFront() {
+        guard let window else { return }
+
+        NSRunningApplication.current.activate(options: [.activateIgnoringOtherApps])
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        window.orderFrontRegardless()
+        window.makeKey()
+    }
+
+    private func scheduleForegroundPass(after delay: TimeInterval) {
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self, self.window?.isVisible == true else { return }
+            self.bringSettingsWindowToFront()
+        }
+        foregroundWorkItems.append(workItem)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
+    }
+
+    private func cancelForegroundWorkItems() {
+        foregroundWorkItems.forEach { $0.cancel() }
+        foregroundWorkItems.removeAll()
+    }
+
+    private func stopCapturingShortcut() {
+        if let shortcutCaptureMonitor {
+            NSEvent.removeMonitor(shortcutCaptureMonitor)
+            self.shortcutCaptureMonitor = nil
+        }
+    }
+
+    private func shortcut(from event: NSEvent) -> KeyboardShortcut? {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        var modifiers: UInt32 = 0
+
+        if flags.contains(.control) {
+            modifiers |= UInt32(controlKey)
+        }
+        if flags.contains(.option) {
+            modifiers |= UInt32(optionKey)
+        }
+        if flags.contains(.shift) {
+            modifiers |= UInt32(shiftKey)
+        }
+        if flags.contains(.command) {
+            modifiers |= UInt32(cmdKey)
+        }
+
+        let modifierCount = [
+            UInt32(controlKey),
+            UInt32(optionKey),
+            UInt32(shiftKey),
+            UInt32(cmdKey),
+        ].filter { modifiers & $0 != 0 }.count
+
+        guard modifierCount >= 2 else {
+            return nil
+        }
+
+        let rawKeyLabel = event.charactersIgnoringModifiers?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased()
+
+        guard let rawKeyLabel, !rawKeyLabel.isEmpty else {
+            return nil
+        }
+
+        return KeyboardShortcut(
+            keyCode: UInt32(event.keyCode),
+            modifiers: modifiers,
+            keyLabel: KeyboardShortcut.keyLabel(for: UInt32(event.keyCode), fallback: rawKeyLabel)
+        )
+    }
+
+    private func dockIdleLabel(for seconds: Double) -> String {
+        if seconds <= 0 {
+            return "Always"
+        }
+
+        return "\(Int(seconds.rounded()))s"
     }
 }

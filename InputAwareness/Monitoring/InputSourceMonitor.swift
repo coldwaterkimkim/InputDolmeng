@@ -1,4 +1,5 @@
 import Carbon
+import AppKit
 import Foundation
 
 enum InputSourceState: String, Codable, CaseIterable {
@@ -52,6 +53,7 @@ final class InputSourceMonitor {
 
     private(set) var currentSnapshot = InputSourceSnapshot.unknown
     private var isStarted = false
+    private var workspaceActivationObserver: NSObjectProtocol?
 
     func start() {
         guard !isStarted else { return }
@@ -65,6 +67,13 @@ final class InputSourceMonitor {
             nil,
             .deliverImmediately
         )
+        workspaceActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleApplicationActivation()
+        }
 
         refreshCurrentSnapshot(notify: true)
     }
@@ -77,11 +86,26 @@ final class InputSourceMonitor {
             CFNotificationCenterGetDistributedCenter(),
             Unmanaged.passUnretained(self).toOpaque()
         )
+        if let workspaceActivationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(workspaceActivationObserver)
+            self.workspaceActivationObserver = nil
+        }
     }
 
     func handleInputSourceChanged() {
         DispatchQueue.main.async { [weak self] in
             self?.refreshCurrentSnapshot(notify: true)
+        }
+    }
+
+    private func handleApplicationActivation() {
+        refreshCurrentSnapshot(notify: true)
+
+        for delay in [0.12, 0.35] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.isStarted else { return }
+                self.refreshCurrentSnapshot(notify: true)
+            }
         }
     }
 

@@ -1,13 +1,35 @@
 import AppKit
 
+private final class OverlayRootView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        for subview in subviews.reversed() {
+            let localPoint = convert(point, to: subview)
+            if let hitView = subview.hitTest(localPoint) {
+                return hitView
+            }
+        }
+
+        return nil
+    }
+}
+
 final class OverlayPanel: NSPanel {
-    private let rootView = NSView()
+    private let rootView = OverlayRootView()
     private let haloView = HaloView(frame: .zero)
     private var resolvedSettings = AppSettings.makeDefaults().resolvedIndicatorSettings(for: .unknown)
+    private var lastCompatibilityMode: OverlayCompatibilityMode?
+    private var lastFrameOrigin = CGPoint(x: -.greatestFiniteMagnitude, y: -.greatestFiniteMagnitude)
+    private var lastFrameSize = CGSize.zero
+    private var currentCenterPoint: CGPoint?
+    private var currentScreen: NSScreen?
 
-    init(screen: NSScreen) {
+    var onHaloDragged: ((CGPoint) -> Void)?
+    var onHaloDragEnded: ((CGPoint) -> Void)?
+
+    init() {
+        let initialSize = HaloView.preferredSize(for: AppSettings.makeDefaults().resolvedIndicatorSettings(for: .unknown))
         super.init(
-            contentRect: screen.frame,
+            contentRect: CGRect(origin: .zero, size: initialSize),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -18,19 +40,27 @@ final class OverlayPanel: NSPanel {
         hasShadow = false
         ignoresMouseEvents = true
         hidesOnDeactivate = false
-        level = .screenSaver
         animationBehavior = .none
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
 
-        rootView.frame = CGRect(origin: .zero, size: screen.frame.size)
+        rootView.frame = CGRect(origin: .zero, size: initialSize)
         rootView.autoresizingMask = [.width, .height]
         rootView.wantsLayer = true
         rootView.layer?.backgroundColor = NSColor.clear.cgColor
         contentView = rootView
 
-        haloView.isHidden = true
+        haloView.frame = rootView.bounds
+        haloView.autoresizingMask = [.width, .height]
+        haloView.onDragChanged = { [weak self] localCenterPoint in
+            self?.forwardDrag(localCenterPoint, ended: false)
+        }
+        haloView.onDragEnded = { [weak self] localCenterPoint in
+            self?.forwardDrag(localCenterPoint, ended: true)
+        }
         rootView.addSubview(haloView)
-        orderFrontRegardless()
+
+        updateResolvedSettings(AppSettings.makeDefaults().resolvedIndicatorSettings(for: .unknown))
+        orderOut(nil)
     }
 
     override var canBecomeKey: Bool {
@@ -41,51 +71,130 @@ final class OverlayPanel: NSPanel {
         false
     }
 
-    func updateFrame(for screen: NSScreen) {
-        setFrame(screen.frame, display: true)
-        rootView.frame = CGRect(origin: .zero, size: screen.frame.size)
-        orderFrontRegardless()
-    }
-
     func updateResolvedSettings(_ settings: ResolvedIndicatorSettings) {
+        let previousSize = haloView.preferredSize
         resolvedSettings = settings
+
+        if lastCompatibilityMode != settings.compatibilityMode {
+            applyCompatibilityMode(settings.compatibilityMode)
+            lastCompatibilityMode = settings.compatibilityMode
+        }
+
         haloView.apply(settings: settings)
 
         if !settings.shouldDisplay {
-            haloView.isHidden = true
-        }
-    }
-
-    func moveHalo(to localPoint: CGPoint?) {
-        guard resolvedSettings.shouldDisplay, let localPoint else {
-            haloView.isHidden = true
+            hide()
             return
         }
 
-        let haloSize = haloView.preferredSize
+        if previousSize != haloView.preferredSize {
+            relayoutCurrentPosition(force: true)
+        }
+    }
+
+    func move(to centerPoint: CGPoint?, on screen: NSScreen) {
+        currentCenterPoint = centerPoint
+        currentScreen = screen
+
+        guard resolvedSettings.shouldDisplay, let centerPoint else {
+            hide()
+            return
+        }
+
+        let targetFrame = frameFor(centerPoint: centerPoint, on: screen)
+        if lastFrameOrigin == targetFrame.origin, lastFrameSize == targetFrame.size, isVisible {
+            return
+        }
+
+        setFrame(targetFrame, display: false)
+        if !isVisible {
+            orderFrontRegardless()
+        }
+
+        lastFrameOrigin = targetFrame.origin
+        lastFrameSize = targetFrame.size
+    }
+
+    func hide() {
+        currentCenterPoint = nil
+        if isVisible {
+            orderOut(nil)
+        }
+        lastFrameOrigin = CGPoint(x: -.greatestFiniteMagnitude, y: -.greatestFiniteMagnitude)
+        lastFrameSize = .zero
+    }
+
+    func setInteractive(_ isEnabled: Bool) {
+        haloView.isInteractive = isEnabled
+        ignoresMouseEvents = !isEnabled
+
+        if isEnabled, isVisible {
+            orderFrontRegardless()
+        }
+    }
+
+    private func relayoutCurrentPosition(force: Bool) {
+        guard let currentCenterPoint, let currentScreen else { return }
+
+        let targetFrame = frameFor(centerPoint: currentCenterPoint, on: currentScreen)
+        if !force, lastFrameOrigin == targetFrame.origin, lastFrameSize == targetFrame.size, isVisible {
+            return
+        }
+
+        setFrame(targetFrame, display: false)
+        if isVisible {
+            orderFrontRegardless()
+        }
+
+        lastFrameOrigin = targetFrame.origin
+        lastFrameSize = targetFrame.size
+    }
+
+    private func frameFor(centerPoint: CGPoint, on screen: NSScreen) -> CGRect {
+        let size = haloView.preferredSize
+        let padding = HaloView.renderingPadding(for: resolvedSettings)
         let unclampedOrigin = CGPoint(
-            x: localPoint.x - (haloSize.width / 2),
-            y: localPoint.y - (haloSize.height / 2)
+            x: centerPoint.x - (size.width / 2),
+            y: centerPoint.y - (size.height / 2)
         )
 
-        let maxX = max(0, rootView.bounds.width - haloSize.width)
-        let maxY = max(0, rootView.bounds.height - haloSize.height)
-
+        let minX = screen.frame.minX - padding
+        let minY = screen.frame.minY - padding
+        let maxX = screen.frame.maxX - size.width + padding
+        let maxY = screen.frame.maxY - size.height + padding
         let clampedOrigin = CGPoint(
-            x: min(max(unclampedOrigin.x, 0), maxX),
-            y: min(max(unclampedOrigin.y, 0), maxY)
+            x: clamped(unclampedOrigin.x, min: minX, max: maxX),
+            y: clamped(unclampedOrigin.y, min: minY, max: maxY)
         )
 
-        let pixelAlignedOrigin = CGPoint(
-            x: round(clampedOrigin.x),
-            y: round(clampedOrigin.y)
+        return CGRect(
+            origin: CGPoint(x: round(clampedOrigin.x), y: round(clampedOrigin.y)),
+            size: size
+        )
+    }
+
+    private func clamped(_ value: CGFloat, min lowerBound: CGFloat, max upperBound: CGFloat) -> CGFloat {
+        guard lowerBound <= upperBound else { return value }
+        return Swift.min(Swift.max(value, lowerBound), upperBound)
+    }
+
+    private func forwardDrag(_ localCenterPoint: CGPoint, ended: Bool) {
+        let screenCenterPoint = CGPoint(
+            x: frame.minX + localCenterPoint.x,
+            y: frame.minY + localCenterPoint.y
         )
 
-        NSAnimationContext.beginGrouping()
-        NSAnimationContext.current.duration = 0
-        haloView.frame = CGRect(origin: pixelAlignedOrigin, size: haloSize)
-        haloView.layoutSubtreeIfNeeded()
-        NSAnimationContext.endGrouping()
-        haloView.isHidden = false
+        if ended {
+            onHaloDragEnded?(screenCenterPoint)
+        } else {
+            onHaloDragged?(screenCenterPoint)
+        }
+    }
+
+    private func applyCompatibilityMode(_ mode: OverlayCompatibilityMode) {
+        level = mode.windowLevel
+        if isVisible {
+            orderFrontRegardless()
+        }
     }
 }

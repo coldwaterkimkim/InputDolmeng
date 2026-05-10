@@ -30,28 +30,28 @@ final class SettingsStore {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         self.encoder = encoder
         self.decoder = JSONDecoder()
-        self.settings = SettingsStore.load(
+        self.settings = SettingsStore.normalize(SettingsStore.load(
             from: userDefaults,
             storageKey: storageKey,
             decoder: decoder
-        ) ?? AppSettings.makeDefaults()
+        ) ?? AppSettings.makeDefaults())
     }
 
     func reload() {
-        settings = Self.load(
+        settings = Self.normalize(Self.load(
             from: userDefaults,
             storageKey: storageKey,
             decoder: decoder
-        ) ?? AppSettings.makeDefaults()
+        ) ?? AppSettings.makeDefaults())
     }
 
     func resetToDefaults() {
-        settings = AppSettings.makeDefaults()
+        settings = Self.normalize(AppSettings.makeDefaults())
     }
 
     @discardableResult
     func replace(with newSettings: AppSettings) -> AppSettings {
-        settings = newSettings
+        settings = Self.normalize(newSettings)
         return settings
     }
 
@@ -59,7 +59,7 @@ final class SettingsStore {
     func update(_ mutate: (inout AppSettings) -> Void) -> AppSettings {
         var draft = settings
         mutate(&draft)
-        settings = draft
+        settings = Self.normalize(draft)
         return settings
     }
 
@@ -125,5 +125,9 @@ final class SettingsStore {
         }
 
         return nil
+    }
+
+    private static func normalize(_ settings: AppSettings) -> AppSettings {
+        settings.normalizedIndependentSources()
     }
 }

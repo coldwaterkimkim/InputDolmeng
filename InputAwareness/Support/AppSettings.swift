@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 
 enum IndicatorStyle: String, Codable, CaseIterable {
     case none
@@ -38,16 +39,56 @@ enum IndicatorStyle: String, Codable, CaseIterable {
     }
 }
 
-enum OverlayTransportMode: String, Codable, CaseIterable {
-    case displayPanelsA
-    case floatingPanelB
+enum IndicatorSizePolicy {
+    static let minimum: Double = 6
+    static let sliderMaximum: Double = 360
+
+    static func normalized(_ requestedSize: Double, fallback: Double) -> Double {
+        let fallbackValue = fallback.isFinite && fallback > 0 ? fallback : minimum
+        guard requestedSize.isFinite else {
+            return max(fallbackValue, minimum)
+        }
+
+        let rawSize = requestedSize > 0 ? requestedSize : fallbackValue
+        return max(rawSize, minimum)
+    }
+}
+
+enum OverlayCompatibilityMode: String, Codable, CaseIterable {
+    case safe
+    case balanced
+    case aggressive
 
     var displayLabel: String {
         switch self {
-        case .displayPanelsA:
-            return "A / Display Panels"
-        case .floatingPanelB:
-            return "B / Floating Panel"
+        case .safe:
+            return "Safe"
+        case .balanced:
+            return "Balanced"
+        case .aggressive:
+            return "Aggressive"
+        }
+    }
+
+    var helperDescription: String {
+        switch self {
+        case .safe:
+            return "Lowest overlay window level. Best chance of not disturbing app hover and redraw."
+        case .balanced:
+            return "Middle ground. Tries to stay visible without using the highest window layer."
+        case .aggressive:
+            return "Highest window layer. Use only when visibility matters more than compatibility."
+        }
+    }
+
+    var windowLevel: NSWindow.Level {
+        switch self {
+        case .safe:
+            return .floating
+        case .balanced:
+            return .statusBar
+        case .aggressive:
+            return .screenSaver
         }
     }
 }
@@ -84,6 +125,15 @@ struct IndicatorColor: Codable, Equatable {
         )
     }
 
+    func clamped() -> IndicatorColor {
+        IndicatorColor(
+            red: Double(clamped(red)),
+            green: Double(clamped(green)),
+            blue: Double(clamped(blue)),
+            alpha: Double(clamped(alpha))
+        )
+    }
+
     private func clamped(_ value: Double) -> CGFloat {
         CGFloat(min(max(value, 0), 1))
     }
@@ -117,16 +167,307 @@ struct SourceColorPalette: Codable, Equatable {
     }
 }
 
+struct GeneratedIndicatorBadgeSettings: Codable, Equatable {
+    var text: String
+    var backgroundColor: IndicatorColor
+    var textColor: IndicatorColor
+    var strokeWidth: Double
+    var textWeight: Double
+    var cornerRadius: Double
+    var fontName: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case text
+        case backgroundColor
+        case textColor
+        case strokeWidth
+        case textWeight
+        case cornerRadius
+        case fontName
+    }
+
+    init(
+        text: String,
+        backgroundColor: IndicatorColor = IndicatorColor(red: 1, green: 1, blue: 1, alpha: 1),
+        textColor: IndicatorColor = IndicatorColor(red: 0, green: 0, blue: 0, alpha: 1),
+        strokeWidth: Double = 4,
+        textWeight: Double = 0,
+        cornerRadius: Double = 6,
+        fontName: String? = nil
+    ) {
+        self.text = text
+        self.backgroundColor = backgroundColor
+        self.textColor = textColor
+        self.strokeWidth = strokeWidth
+        self.textWeight = textWeight
+        self.cornerRadius = cornerRadius
+        self.fontName = fontName
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            text: try container.decodeIfPresent(String.self, forKey: .text) ?? "",
+            backgroundColor: try container.decodeIfPresent(IndicatorColor.self, forKey: .backgroundColor)
+                ?? IndicatorColor(red: 1, green: 1, blue: 1, alpha: 1),
+            textColor: try container.decodeIfPresent(IndicatorColor.self, forKey: .textColor)
+                ?? IndicatorColor(red: 0, green: 0, blue: 0, alpha: 1),
+            strokeWidth: try container.decodeIfPresent(Double.self, forKey: .strokeWidth) ?? 4,
+            textWeight: try container.decodeIfPresent(Double.self, forKey: .textWeight) ?? 0,
+            cornerRadius: try container.decodeIfPresent(Double.self, forKey: .cornerRadius) ?? 6,
+            fontName: try container.decodeIfPresent(String.self, forKey: .fontName)
+        )
+    }
+
+    static func defaultForSource(_ source: InputSourceState) -> GeneratedIndicatorBadgeSettings {
+        let text: String
+        switch source {
+        case .korean:
+            text = "한글"
+        case .english:
+            text = "En"
+        case .unknown:
+            text = "?"
+        }
+
+        return GeneratedIndicatorBadgeSettings(text: text)
+    }
+
+    func normalized(for source: InputSourceState) -> GeneratedIndicatorBadgeSettings {
+        let fallbackText = Self.defaultForSource(source).text
+        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return GeneratedIndicatorBadgeSettings(
+            text: trimmedText.isEmpty ? fallbackText : String(trimmedText.prefix(12)),
+            backgroundColor: backgroundColor.clamped(),
+            textColor: textColor.clamped(),
+            strokeWidth: min(max(strokeWidth, 0), 10),
+            textWeight: min(max(textWeight, -0.8), 0.8),
+            cornerRadius: min(max(cornerRadius, 0), 18),
+            fontName: normalizedFontName(fontName)
+        )
+    }
+
+    private func normalizedFontName(_ rawValue: String?) -> String? {
+        guard let trimmed = rawValue?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+
+        return trimmed
+    }
+}
+
+struct DisplayIndicatorPlacement: Codable, Equatable {
+    var id: String
+    var originX: Double
+    var originY: Double
+
+    init(id: String = UUID().uuidString, originX: Double, originY: Double) {
+        self.id = id
+        self.originX = originX
+        self.originY = originY
+    }
+
+    static func defaultBottomLeft() -> DisplayIndicatorPlacement {
+        DisplayIndicatorPlacement(id: "default-display-indicator", originX: 0, originY: 0)
+    }
+
+    static func centeredDefault() -> DisplayIndicatorPlacement {
+        // A sentinel value interpreted by the overlay as screen center on first render.
+        DisplayIndicatorPlacement(originX: -1, originY: -1)
+    }
+}
+
+struct KeyboardShortcut: Codable, Equatable {
+    var keyCode: UInt32
+    var modifiers: UInt32
+    var keyLabel: String
+
+    static let defaultAlwaysShowToggle = KeyboardShortcut(
+        keyCode: UInt32(kVK_ANSI_I),
+        modifiers: UInt32(controlKey | optionKey | cmdKey),
+        keyLabel: "I"
+    )
+
+    var isValid: Bool {
+        !keyLabel.isEmpty && modifierCount >= 2
+    }
+
+    var displayLabel: String {
+        var parts: [String] = []
+
+        if modifiers & UInt32(controlKey) != 0 {
+            parts.append("Control")
+        }
+        if modifiers & UInt32(optionKey) != 0 {
+            parts.append("Option")
+        }
+        if modifiers & UInt32(shiftKey) != 0 {
+            parts.append("Shift")
+        }
+        if modifiers & UInt32(cmdKey) != 0 {
+            parts.append("Command")
+        }
+
+        parts.append(keyLabel.uppercased())
+        return parts.joined(separator: "+")
+    }
+
+    func normalized() -> KeyboardShortcut {
+        guard isValid else {
+            return .defaultAlwaysShowToggle
+        }
+
+        return KeyboardShortcut(
+            keyCode: keyCode,
+            modifiers: modifiers,
+            keyLabel: Self.keyLabel(for: keyCode, fallback: keyLabel)
+        )
+    }
+
+    static func keyLabel(for keyCode: UInt32, fallback: String) -> String {
+        let keyMap: [UInt32: String] = [
+            UInt32(kVK_ANSI_A): "A",
+            UInt32(kVK_ANSI_B): "B",
+            UInt32(kVK_ANSI_C): "C",
+            UInt32(kVK_ANSI_D): "D",
+            UInt32(kVK_ANSI_E): "E",
+            UInt32(kVK_ANSI_F): "F",
+            UInt32(kVK_ANSI_G): "G",
+            UInt32(kVK_ANSI_H): "H",
+            UInt32(kVK_ANSI_I): "I",
+            UInt32(kVK_ANSI_J): "J",
+            UInt32(kVK_ANSI_K): "K",
+            UInt32(kVK_ANSI_L): "L",
+            UInt32(kVK_ANSI_M): "M",
+            UInt32(kVK_ANSI_N): "N",
+            UInt32(kVK_ANSI_O): "O",
+            UInt32(kVK_ANSI_P): "P",
+            UInt32(kVK_ANSI_Q): "Q",
+            UInt32(kVK_ANSI_R): "R",
+            UInt32(kVK_ANSI_S): "S",
+            UInt32(kVK_ANSI_T): "T",
+            UInt32(kVK_ANSI_U): "U",
+            UInt32(kVK_ANSI_V): "V",
+            UInt32(kVK_ANSI_W): "W",
+            UInt32(kVK_ANSI_X): "X",
+            UInt32(kVK_ANSI_Y): "Y",
+            UInt32(kVK_ANSI_Z): "Z",
+            UInt32(kVK_ANSI_0): "0",
+            UInt32(kVK_ANSI_1): "1",
+            UInt32(kVK_ANSI_2): "2",
+            UInt32(kVK_ANSI_3): "3",
+            UInt32(kVK_ANSI_4): "4",
+            UInt32(kVK_ANSI_5): "5",
+            UInt32(kVK_ANSI_6): "6",
+            UInt32(kVK_ANSI_7): "7",
+            UInt32(kVK_ANSI_8): "8",
+            UInt32(kVK_ANSI_9): "9",
+        ]
+
+        return keyMap[keyCode] ?? fallback.uppercased()
+    }
+
+    private var modifierCount: Int {
+        [
+            UInt32(controlKey),
+            UInt32(optionKey),
+            UInt32(shiftKey),
+            UInt32(cmdKey),
+        ].filter { modifiers & $0 != 0 }.count
+    }
+}
+
 struct GlobalIndicatorSettings: Codable, Equatable {
     var masterEnabled: Bool
+    var showsMenuBarIcon: Bool
+    var showsDockIndicator: Bool
+    var alwaysShowsDockIndicator: Bool
+    var alwaysShowToggleShortcut: KeyboardShortcut
+    var dockIndicatorOriginX: Double
+    var dockIndicatorOriginY: Double
+    var dockIndicatorIdleSeconds: Double
+    var displayIndicators: [DisplayIndicatorPlacement]
     var style: IndicatorStyle
     var customImagePath: String?
     var size: Double
     var opacity: Double
-    var offsetX: Double
-    var offsetY: Double
     var colors: SourceColorPalette
-    var transportMode: OverlayTransportMode
+    var compatibilityMode: OverlayCompatibilityMode
+
+    private enum CodingKeys: String, CodingKey {
+        case masterEnabled
+        case showsMenuBarIcon
+        case showsDockIndicator
+        case alwaysShowsDockIndicator
+        case alwaysShowToggleShortcut
+        case dockIndicatorOriginX
+        case dockIndicatorOriginY
+        case dockIndicatorIdleSeconds
+        case displayIndicators
+        case style
+        case customImagePath
+        case size
+        case opacity
+        case colors
+        case compatibilityMode
+    }
+
+    init(
+        masterEnabled: Bool,
+        showsMenuBarIcon: Bool,
+        showsDockIndicator: Bool,
+        alwaysShowsDockIndicator: Bool,
+        alwaysShowToggleShortcut: KeyboardShortcut,
+        dockIndicatorOriginX: Double,
+        dockIndicatorOriginY: Double,
+        dockIndicatorIdleSeconds: Double,
+        displayIndicators: [DisplayIndicatorPlacement],
+        style: IndicatorStyle,
+        customImagePath: String?,
+        size: Double,
+        opacity: Double,
+        colors: SourceColorPalette,
+        compatibilityMode: OverlayCompatibilityMode
+    ) {
+        self.masterEnabled = masterEnabled
+        self.showsMenuBarIcon = showsMenuBarIcon
+        self.showsDockIndicator = showsDockIndicator
+        self.alwaysShowsDockIndicator = alwaysShowsDockIndicator
+        self.alwaysShowToggleShortcut = alwaysShowToggleShortcut
+        self.dockIndicatorOriginX = dockIndicatorOriginX
+        self.dockIndicatorOriginY = dockIndicatorOriginY
+        self.dockIndicatorIdleSeconds = dockIndicatorIdleSeconds
+        self.displayIndicators = displayIndicators
+        self.style = style
+        self.customImagePath = customImagePath
+        self.size = size
+        self.opacity = opacity
+        self.colors = colors
+        self.compatibilityMode = compatibilityMode
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        masterEnabled = try container.decode(Bool.self, forKey: .masterEnabled)
+        showsMenuBarIcon = try container.decodeIfPresent(Bool.self, forKey: .showsMenuBarIcon) ?? true
+        showsDockIndicator = try container.decodeIfPresent(Bool.self, forKey: .showsDockIndicator) ?? false
+        alwaysShowsDockIndicator = try container.decodeIfPresent(Bool.self, forKey: .alwaysShowsDockIndicator) ?? false
+        alwaysShowToggleShortcut = try container.decodeIfPresent(
+            KeyboardShortcut.self,
+            forKey: .alwaysShowToggleShortcut
+        ) ?? .defaultAlwaysShowToggle
+        dockIndicatorOriginX = try container.decodeIfPresent(Double.self, forKey: .dockIndicatorOriginX) ?? 0
+        dockIndicatorOriginY = try container.decodeIfPresent(Double.self, forKey: .dockIndicatorOriginY) ?? 0
+        dockIndicatorIdleSeconds = try container.decodeIfPresent(Double.self, forKey: .dockIndicatorIdleSeconds) ?? 5
+        displayIndicators = try container.decodeIfPresent([DisplayIndicatorPlacement].self, forKey: .displayIndicators)
+            ?? [DisplayIndicatorPlacement(originX: dockIndicatorOriginX, originY: dockIndicatorOriginY)]
+        style = try container.decode(IndicatorStyle.self, forKey: .style)
+        customImagePath = try container.decodeIfPresent(String.self, forKey: .customImagePath)
+        size = try container.decode(Double.self, forKey: .size)
+        opacity = try container.decode(Double.self, forKey: .opacity)
+        colors = try container.decode(SourceColorPalette.self, forKey: .colors)
+        compatibilityMode = try container.decodeIfPresent(OverlayCompatibilityMode.self, forKey: .compatibilityMode) ?? .safe
+    }
 }
 
 struct SourceIndicatorOverride: Codable, Equatable {
@@ -134,10 +475,9 @@ struct SourceIndicatorOverride: Codable, Equatable {
     var isEnabled: Bool?
     var style: IndicatorStyle?
     var customImagePath: String?
+    var generatedBadge: GeneratedIndicatorBadgeSettings?
     var size: Double?
     var opacity: Double?
-    var offsetX: Double?
-    var offsetY: Double?
     var color: IndicatorColor?
 
     init(
@@ -145,20 +485,18 @@ struct SourceIndicatorOverride: Codable, Equatable {
         isEnabled: Bool? = nil,
         style: IndicatorStyle? = nil,
         customImagePath: String? = nil,
+        generatedBadge: GeneratedIndicatorBadgeSettings? = nil,
         size: Double? = nil,
         opacity: Double? = nil,
-        offsetX: Double? = nil,
-        offsetY: Double? = nil,
         color: IndicatorColor? = nil
     ) {
         self.isOverrideEnabled = isOverrideEnabled
         self.isEnabled = isEnabled
         self.style = style
         self.customImagePath = customImagePath
+        self.generatedBadge = generatedBadge
         self.size = size
         self.opacity = opacity
-        self.offsetX = offsetX
-        self.offsetY = offsetY
         self.color = color
     }
 }
@@ -210,17 +548,29 @@ struct ResolvedIndicatorSettings: Equatable {
     let customImagePath: String?
     let size: Double
     let opacity: Double
-    let offsetX: Double
-    let offsetY: Double
     let color: IndicatorColor
-    let transportMode: OverlayTransportMode
+    let compatibilityMode: OverlayCompatibilityMode
 
     var shouldDisplay: Bool {
         masterEnabled && sourceEnabled && style != .none
     }
 
     var debugSummary: String {
-        "\(source.storageKey) enabled=\(shouldDisplay) style=\(style.rawValue) size=\(size) opacity=\(opacity) offset=(\(offsetX), \(offsetY))"
+        "\(source.storageKey) enabled=\(shouldDisplay) style=\(style.rawValue) size=\(size) opacity=\(opacity)"
+    }
+
+    func replacingSize(_ newSize: Double) -> ResolvedIndicatorSettings {
+        ResolvedIndicatorSettings(
+            source: source,
+            masterEnabled: masterEnabled,
+            sourceEnabled: sourceEnabled,
+            style: style,
+            customImagePath: customImagePath,
+            size: newSize,
+            opacity: opacity,
+            color: color,
+            compatibilityMode: compatibilityMode
+        )
     }
 }
 
@@ -228,44 +578,61 @@ struct AppSettings: Codable, Equatable {
     var global: GlobalIndicatorSettings
     var perSource: PerSourceIndicatorOverrides
 
-    static func makeDefaults() -> AppSettings {
-        AppSettings(
-            global: GlobalIndicatorSettings(
-                masterEnabled: true,
-                style: .ring,
-                customImagePath: nil,
-                size: 18,
-                opacity: 1.0,
-                offsetX: 10,
-                offsetY: -10,
-                colors: SourceColorPalette(
-                    korean: IndicatorColor(red: 1.0, green: 0.69, blue: 0.30, alpha: 1.0),
-                    english: IndicatorColor(red: 0.24, green: 0.79, blue: 1.0, alpha: 1.0),
-                    unknown: IndicatorColor(red: 0.68, green: 0.70, blue: 0.74, alpha: 1.0)
-                ),
-                transportMode: .displayPanelsA
+    static func defaultGlobalSettings() -> GlobalIndicatorSettings {
+        GlobalIndicatorSettings(
+            masterEnabled: true,
+            showsMenuBarIcon: true,
+            showsDockIndicator: false,
+            alwaysShowsDockIndicator: false,
+            alwaysShowToggleShortcut: .defaultAlwaysShowToggle,
+            dockIndicatorOriginX: 0,
+            dockIndicatorOriginY: 0,
+            dockIndicatorIdleSeconds: 5,
+            displayIndicators: [DisplayIndicatorPlacement.defaultBottomLeft()],
+            style: .ring,
+            customImagePath: nil,
+            size: 18,
+            opacity: 1.0,
+            colors: SourceColorPalette(
+                korean: IndicatorColor(red: 1.0, green: 0.69, blue: 0.30, alpha: 1.0),
+                english: IndicatorColor(red: 0.24, green: 0.79, blue: 1.0, alpha: 1.0),
+                unknown: IndicatorColor(red: 0.68, green: 0.70, blue: 0.74, alpha: 1.0)
             ),
-            perSource: PerSourceIndicatorOverrides()
+            compatibilityMode: .safe
         )
     }
 
-    func resolvedIndicatorSettings(for source: InputSourceState) -> ResolvedIndicatorSettings {
-        let override = perSource[source]
+    static func defaultSourceSettings(
+        for source: InputSourceState,
+        global: GlobalIndicatorSettings = AppSettings.defaultGlobalSettings()
+    ) -> SourceIndicatorOverride {
+        SourceIndicatorOverride(
+            isOverrideEnabled: true,
+            isEnabled: true,
+            style: global.style,
+            customImagePath: global.customImagePath,
+            generatedBadge: nil,
+            size: global.size,
+            opacity: global.opacity,
+            color: global.colors.color(for: source)
+        )
+    }
 
-        let sourceEnabled = override.isOverrideEnabled ? (override.isEnabled ?? true) : true
-        let style = override.isOverrideEnabled ? (override.style ?? global.style) : global.style
-        let customImagePath = normalizedImagePath(
-            override.isOverrideEnabled ? (override.customImagePath ?? global.customImagePath) : global.customImagePath
-        )
-        let size = resolvedSize(
-            override.isOverrideEnabled ? override.size : nil,
-            globalValue: global.size,
-            style: style
-        )
-        let opacity = resolvedOpacity(override.isOverrideEnabled ? override.opacity : nil, globalValue: global.opacity)
-        let offsetX = override.isOverrideEnabled ? (override.offsetX ?? global.offsetX) : global.offsetX
-        let offsetY = override.isOverrideEnabled ? (override.offsetY ?? global.offsetY) : global.offsetY
-        let color = override.isOverrideEnabled ? (override.color ?? global.colors.color(for: source)) : global.colors.color(for: source)
+    static func makeDefaults() -> AppSettings {
+        AppSettings(global: defaultGlobalSettings(), perSource: PerSourceIndicatorOverrides())
+            .normalizedIndependentSources()
+    }
+
+    func resolvedIndicatorSettings(for source: InputSourceState) -> ResolvedIndicatorSettings {
+        let sourceSettings = perSource[source]
+        let seeded = Self.defaultSourceSettings(for: source, global: global)
+
+        let sourceEnabled = sourceSettings.isEnabled ?? seeded.isEnabled ?? true
+        let style = sourceSettings.style ?? seeded.style ?? global.style
+        let customImagePath = Self.normalizedImagePath(sourceSettings.customImagePath ?? seeded.customImagePath)
+        let size = resolvedSize(sourceSettings.size ?? seeded.size, globalValue: global.size, style: style)
+        let opacity = resolvedOpacity(sourceSettings.opacity ?? seeded.opacity, globalValue: global.opacity)
+        let color = sourceSettings.color ?? seeded.color ?? global.colors.color(for: source)
 
         return ResolvedIndicatorSettings(
             source: source,
@@ -275,16 +642,55 @@ struct AppSettings: Codable, Equatable {
             customImagePath: customImagePath,
             size: size,
             opacity: opacity,
-            offsetX: offsetX,
-            offsetY: offsetY,
             color: color,
-            transportMode: global.transportMode
+            compatibilityMode: global.compatibilityMode
         )
+    }
+
+    func normalizedIndependentSources() -> AppSettings {
+        var normalized = self
+        normalized.global.compatibilityMode = .safe
+        normalized.global.size = IndicatorSizePolicy.normalized(
+            normalized.global.size,
+            fallback: normalized.global.style.fallbackSize
+        )
+        normalized.global.opacity = min(max(normalized.global.opacity, 0), 1)
+        if !normalized.global.alwaysShowToggleShortcut.isValid {
+            normalized.global.alwaysShowToggleShortcut = .defaultAlwaysShowToggle
+        } else {
+            normalized.global.alwaysShowToggleShortcut = normalized.global.alwaysShowToggleShortcut.normalized()
+        }
+        normalized.global.dockIndicatorOriginX = normalizedDockIndicatorOrigin(normalized.global.dockIndicatorOriginX)
+        normalized.global.dockIndicatorOriginY = normalizedDockIndicatorOrigin(normalized.global.dockIndicatorOriginY)
+        normalized.global.dockIndicatorIdleSeconds = normalizedDockIndicatorIdleSeconds(normalized.global.dockIndicatorIdleSeconds)
+        normalized.global.displayIndicators = normalizedDisplayIndicators(
+            normalized.global.displayIndicators,
+            legacyOriginX: normalized.global.dockIndicatorOriginX,
+            legacyOriginY: normalized.global.dockIndicatorOriginY
+        )
+
+        for source in InputSourceState.allCases {
+            let defaults = Self.defaultSourceSettings(for: source, global: normalized.global)
+            var sourceSettings = normalized.perSource[source]
+
+            sourceSettings.isOverrideEnabled = true
+            sourceSettings.isEnabled = sourceSettings.isEnabled ?? defaults.isEnabled
+            sourceSettings.style = sourceSettings.style ?? defaults.style
+            sourceSettings.customImagePath = Self.normalizedImagePath(sourceSettings.customImagePath ?? defaults.customImagePath)
+            sourceSettings.generatedBadge = sourceSettings.generatedBadge?.normalized(for: source)
+            sourceSettings.size = sourceSettings.size ?? defaults.size
+            sourceSettings.opacity = sourceSettings.opacity ?? defaults.opacity
+            sourceSettings.color = sourceSettings.color ?? defaults.color
+
+            normalized.perSource[source] = sourceSettings
+        }
+
+        return normalized
     }
 
     private func resolvedSize(_ overrideValue: Double?, globalValue: Double, style: IndicatorStyle) -> Double {
         let candidate = overrideValue ?? globalValue
-        return candidate > 0 ? candidate : style.fallbackSize
+        return IndicatorSizePolicy.normalized(candidate, fallback: style.fallbackSize)
     }
 
     private func resolvedOpacity(_ overrideValue: Double?, globalValue: Double) -> Double {
@@ -292,7 +698,33 @@ struct AppSettings: Codable, Equatable {
         return min(max(candidate, 0), 1)
     }
 
-    private func normalizedImagePath(_ path: String?) -> String? {
+    private func normalizedDockIndicatorOrigin(_ value: Double) -> Double {
+        min(max(value, 0), 10_000)
+    }
+
+    private func normalizedDockIndicatorIdleSeconds(_ value: Double) -> Double {
+        min(max(value, 0), 300)
+    }
+
+    private func normalizedDisplayIndicators(
+        _ indicators: [DisplayIndicatorPlacement],
+        legacyOriginX: Double,
+        legacyOriginY: Double
+    ) -> [DisplayIndicatorPlacement] {
+        let sourceIndicators = indicators.isEmpty
+            ? [DisplayIndicatorPlacement(originX: legacyOriginX, originY: legacyOriginY)]
+            : indicators
+
+        return sourceIndicators.map { indicator in
+            DisplayIndicatorPlacement(
+                id: indicator.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? UUID().uuidString : indicator.id,
+                originX: indicator.originX < 0 ? indicator.originX : normalizedDockIndicatorOrigin(indicator.originX),
+                originY: indicator.originY < 0 ? indicator.originY : normalizedDockIndicatorOrigin(indicator.originY)
+            )
+        }
+    }
+
+    private static func normalizedImagePath(_ path: String?) -> String? {
         guard let trimmed = path?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
             return nil
         }
