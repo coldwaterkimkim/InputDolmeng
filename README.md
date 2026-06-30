@@ -1,71 +1,56 @@
-# InputDolmeng / InputAwareness
+# InputDolmeng
 
-InputDolmeng is a local macOS utility prototype that makes the current keyboard
-input source visible on screen.
+![InputDolmeng settings](docs/screenshots/inputdolmeng-settings.png)
 
-It started as an AppKit spike named `InputAwareness`, focused on reducing the
-small but repeated friction of losing track of whether the Mac is currently in a
-Korean or English input mode.
+현재 macOS 입력 소스가 한글인지 영어인지 화면 위에 가볍게 보여주는 로컬 메뉴바 유틸리티입니다. 초기 프로젝트명은 `InputAwareness`였습니다.
 
-## What It Does
+## 만든 이유
 
-- Monitors the current macOS input source
-- Shows a lightweight display indicator for the active input mode
-- Lets the user customize generated badge images for each input source
-- Supports multiple screen-attached indicators with corner and edge presets
-- Keeps indicators visually aligned when display size or indicator size changes
+한글과 영어를 자주 오가며 작업하다 보면, 지금 입력 모드가 무엇인지 착각해서 짧은 오타가 반복됩니다. 이 문제는 크지는 않지만 하루에 여러 번 흐름을 끊습니다.
 
-## Build and Run
+InputDolmeng은 입력 모드를 매번 확인하지 않아도 화면에서 바로 알아볼 수 있게 하려고 만들었습니다.
+
+## 해결 방식
+
+macOS의 현재 입력 소스를 감지하고, 사용자가 정한 위치에 작은 표시기를 띄웁니다. 표시기는 입력 소스별로 다르게 설정할 수 있고, 여러 디스플레이에서도 위치가 어긋나지 않도록 화면 기준 배치를 관리합니다.
+
+## 구현한 것
+
+- 현재 macOS 입력 소스 감지
+- 한글/영어/기타 입력 소스별 표시기
+- 화면 모서리와 변 기준 프리셋 배치
+- 여러 디스플레이에 같은 기준으로 표시기 배치
+- 표시기 크기, 투명도, 이미지, 색상 설정
+- 입력 소스별 custom badge PNG 생성
+- 메뉴바 아이콘 표시 여부와 단축키 설정
+- 설정값 로컬 저장
+
+## 기술 구성
+
+- AppKit
+- Carbon 입력 소스 API
+- 오버레이 패널
+- `UserDefaults` 기반 설정 저장
+- 로컬 이미지 에셋 저장
+
+## 실행 방법
 
 ```bash
 ./run_local.sh
 ```
 
-## Editable Badge Indicators
-
-Preferences can generate custom badge PNGs directly for each input source. The
-badge editor supports text, background color, shared text/stroke color, stroke
-width, text weight, corner radius, and installed Mac font families. Generated
-badges are saved under `~/Library/Application Support/InputAwareness/UploadedPNGs`
-and then reused through the existing custom-image indicator path.
-
-Display indicator placement supports edge presets in Preferences: 4 corners and
-8 edges. Preset indicators store an edge anchor so corners remain flush to the
-screen bounds and middle-edge indicators remain centered even when display size
-or indicator size changes. Manually dragging a preset indicator converts that
-indicator back to a custom free-positioned placement.
-
-The cursor-following indicator path has been removed. Display indicators remain
-screen-attached, with user activity monitoring kept only for show/hide timing.
-
-## Fallback build used in this environment
-
-`xcodebuild` may fail if the local Xcode installation has a broken plug-in state. The spike was verified with:
+Xcode에서 열어 실행할 수도 있습니다.
 
 ```bash
-swiftc -sdk $(xcrun --show-sdk-path) -target arm64-apple-macos13.0 -framework AppKit -framework Carbon \
-  InputAwareness/App/main.swift \
-  InputAwareness/App/AppDelegate.swift \
-  InputAwareness/App/StatusItemController.swift \
-  InputAwareness/App/ControlPanelController.swift \
-  InputAwareness/App/DisplayIndicatorLayoutWindowController.swift \
-  InputAwareness/Monitoring/InputSourceMonitor.swift \
-  InputAwareness/Monitoring/UserActivityMonitor.swift \
-  InputAwareness/Overlay/HaloView.swift \
-  InputAwareness/Overlay/OverlayPanel.swift \
-  InputAwareness/Overlay/OverlayCoordinator.swift \
-  InputAwareness/Support/AppSettings.swift \
-  InputAwareness/Support/ImageAssetStore.swift \
-  InputAwareness/Support/SettingsStore.swift \
-  -o /tmp/InputAwarenessSpike
+open InputAwareness.xcodeproj
 ```
 
-## Manual checks
+## 권한과 개인정보
 
-- Switch between Korean and English input sources and confirm the display indicator color changes immediately.
-- Move across multiple displays and confirm the same indicator layout appears on every connected display.
-- Move focus between displays with different resolutions and confirm edge-aligned indicators stay attached to each display edge.
-- Stack displays vertically in macOS display arrangement and confirm bottom-edge indicators do not spill into the lower display.
-- In Preferences, apply 4 Corners and 8 Edges presets and confirm corner indicators are flush while edge-middle indicators are centered.
-- Use Remove One repeatedly and confirm the display indicator count drops one at a time until one indicator remains.
-- Click Finder, Chrome, TextEdit, and Terminal and confirm the overlay does not steal focus or block clicks.
+다른 앱 위에서 입력 상태를 표시하려면 macOS 손쉬운 사용 권한이 필요할 수 있습니다.
+
+이 앱은 입력 내용을 읽거나 저장하지 않습니다. 현재 입력 소스 상태와 표시기 설정만 로컬에서 사용합니다.
+
+## 현재 범위
+
+InputDolmeng은 입력기 전환 실수를 줄이는 작은 로컬 도구입니다. 텍스트 교정, 키보드 매크로, 입력 내용 분석 기능은 포함하지 않았고, 현재 입력 상태를 시각적으로 알려주는 데 집중했습니다.
