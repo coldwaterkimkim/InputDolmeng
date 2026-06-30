@@ -256,24 +256,257 @@ struct GeneratedIndicatorBadgeSettings: Codable, Equatable {
     }
 }
 
+enum DisplayIndicatorEdgeAnchor: String, Codable, CaseIterable {
+    case topLeft
+    case topCenter
+    case topRight
+    case middleRight
+    case bottomRight
+    case bottomCenter
+    case bottomLeft
+    case middleLeft
+
+    static let fourCorners: [DisplayIndicatorEdgeAnchor] = [
+        .topLeft,
+        .topRight,
+        .bottomRight,
+        .bottomLeft,
+    ]
+
+    static let eightEdges: [DisplayIndicatorEdgeAnchor] = [
+        .topLeft,
+        .topCenter,
+        .topRight,
+        .middleRight,
+        .bottomRight,
+        .bottomCenter,
+        .bottomLeft,
+        .middleLeft,
+    ]
+}
+
 struct DisplayIndicatorPlacement: Codable, Equatable {
     var id: String
     var originX: Double
     var originY: Double
+    var referenceScreenWidth: Double?
+    var referenceScreenHeight: Double?
+    var edgeAnchor: DisplayIndicatorEdgeAnchor?
 
-    init(id: String = UUID().uuidString, originX: Double, originY: Double) {
+    init(
+        id: String = UUID().uuidString,
+        originX: Double,
+        originY: Double,
+        referenceScreenWidth: Double? = nil,
+        referenceScreenHeight: Double? = nil,
+        edgeAnchor: DisplayIndicatorEdgeAnchor? = nil
+    ) {
         self.id = id
         self.originX = originX
         self.originY = originY
+        self.referenceScreenWidth = referenceScreenWidth
+        self.referenceScreenHeight = referenceScreenHeight
+        self.edgeAnchor = edgeAnchor
     }
 
     static func defaultBottomLeft() -> DisplayIndicatorPlacement {
-        DisplayIndicatorPlacement(id: "default-display-indicator", originX: 0, originY: 0)
+        DisplayIndicatorPlacement(
+            id: "default-display-indicator",
+            originX: 0,
+            originY: 0,
+            edgeAnchor: .bottomLeft
+        )
     }
 
     static func centeredDefault() -> DisplayIndicatorPlacement {
         // A sentinel value interpreted by the overlay as screen center on first render.
         DisplayIndicatorPlacement(originX: -1, originY: -1)
+    }
+
+    static func preset(
+        anchors: [DisplayIndicatorEdgeAnchor],
+        referenceScreenSize: CGSize,
+        indicatorSize: CGSize
+    ) -> [DisplayIndicatorPlacement] {
+        anchors.map { anchor in
+            let origin = DisplayIndicatorGeometry.anchoredOrigin(
+                anchor: anchor,
+                targetScreenSize: referenceScreenSize,
+                indicatorSize: indicatorSize
+            )
+
+            return DisplayIndicatorPlacement(
+                originX: Double(origin.x),
+                originY: Double(origin.y),
+                referenceScreenWidth: Double(referenceScreenSize.width),
+                referenceScreenHeight: Double(referenceScreenSize.height),
+                edgeAnchor: anchor
+            )
+        }
+    }
+
+    var referenceScreenSize: CGSize? {
+        guard
+            let referenceScreenWidth,
+            let referenceScreenHeight,
+            referenceScreenWidth.isFinite,
+            referenceScreenHeight.isFinite,
+            referenceScreenWidth > 0,
+            referenceScreenHeight > 0
+        else {
+            return nil
+        }
+
+        return CGSize(width: CGFloat(referenceScreenWidth), height: CGFloat(referenceScreenHeight))
+    }
+}
+
+enum DisplayIndicatorGeometry {
+    static func origin(
+        for indicator: DisplayIndicatorPlacement,
+        targetScreenSize: CGSize,
+        indicatorSize: CGSize,
+        referenceScreenSize: CGSize
+    ) -> CGPoint {
+        if let edgeAnchor = indicator.edgeAnchor {
+            return anchoredOrigin(
+                anchor: edgeAnchor,
+                targetScreenSize: targetScreenSize,
+                indicatorSize: indicatorSize
+            )
+        }
+
+        let maxX = max(0, targetScreenSize.width - indicatorSize.width)
+        let maxY = max(0, targetScreenSize.height - indicatorSize.height)
+
+        if indicator.originX < 0 || indicator.originY < 0 {
+            return CGPoint(
+                x: round(maxX / 2),
+                y: round(maxY / 2)
+            )
+        }
+
+        let referenceMaxX = max(0, referenceScreenSize.width - indicatorSize.width)
+        let referenceMaxY = max(0, referenceScreenSize.height - indicatorSize.height)
+
+        return CGPoint(
+            x: scaledAxisOrigin(CGFloat(indicator.originX), referenceMax: referenceMaxX, targetMax: maxX),
+            y: scaledAxisOrigin(CGFloat(indicator.originY), referenceMax: referenceMaxY, targetMax: maxY)
+        )
+    }
+
+    static func anchoredOrigin(
+        anchor: DisplayIndicatorEdgeAnchor,
+        targetScreenSize: CGSize,
+        indicatorSize: CGSize
+    ) -> CGPoint {
+        let maxX = max(0, targetScreenSize.width - indicatorSize.width)
+        let maxY = max(0, targetScreenSize.height - indicatorSize.height)
+        let centerX = round(maxX / 2)
+        let centerY = round(maxY / 2)
+
+        switch anchor {
+        case .topLeft:
+            return CGPoint(x: 0, y: maxY)
+        case .topCenter:
+            return CGPoint(x: centerX, y: maxY)
+        case .topRight:
+            return CGPoint(x: maxX, y: maxY)
+        case .middleRight:
+            return CGPoint(x: maxX, y: centerY)
+        case .bottomRight:
+            return CGPoint(x: maxX, y: 0)
+        case .bottomCenter:
+            return CGPoint(x: centerX, y: 0)
+        case .bottomLeft:
+            return CGPoint(x: 0, y: 0)
+        case .middleLeft:
+            return CGPoint(x: 0, y: centerY)
+        }
+    }
+
+    static func referenceScreenSize(
+        for indicator: DisplayIndicatorPlacement,
+        indicatorSize: CGSize,
+        targetScreenSize: CGSize,
+        candidateScreenSizes: [CGSize],
+        allIndicators: [DisplayIndicatorPlacement]
+    ) -> CGSize {
+        if let referenceScreenSize = indicator.referenceScreenSize {
+            return referenceScreenSize
+        }
+
+        return inferredLegacyReferenceScreenSize(
+            indicatorSize: indicatorSize,
+            candidateScreenSizes: candidateScreenSizes,
+            allIndicators: allIndicators
+        ) ?? targetScreenSize
+    }
+
+    private static func scaledAxisOrigin(_ origin: CGFloat, referenceMax: CGFloat, targetMax: CGFloat) -> CGFloat {
+        guard referenceMax > 0, targetMax > 0 else {
+            return round(min(max(origin, 0), targetMax))
+        }
+
+        let ratio = min(max(origin / referenceMax, 0), 1)
+        return round(ratio * targetMax)
+    }
+
+    static func inferredLegacyReferenceScreenSize(
+        indicatorSize: CGSize,
+        candidateScreenSizes: [CGSize],
+        allIndicators: [DisplayIndicatorPlacement]
+    ) -> CGSize? {
+        let legacyIndicators = allIndicators.filter {
+            $0.referenceScreenSize == nil && $0.originX >= 0 && $0.originY >= 0
+        }
+        guard !legacyIndicators.isEmpty else { return nil }
+
+        let maxOriginX = CGFloat(legacyIndicators.map(\.originX).max() ?? 0)
+        let maxOriginY = CGFloat(legacyIndicators.map(\.originY).max() ?? 0)
+        let hasHorizontalSignal = maxOriginX > indicatorSize.width
+        let hasVerticalSignal = maxOriginY > indicatorSize.height
+        guard hasHorizontalSignal || hasVerticalSignal else { return nil }
+
+        let expectedWidth = maxOriginX + indicatorSize.width
+        let expectedHeight = maxOriginY + indicatorSize.height
+        let candidates = candidateScreenSizes.filter {
+            $0.width >= maxOriginX && $0.height >= maxOriginY
+        }
+        guard !candidates.isEmpty else { return nil }
+
+        return candidates.min { lhs, rhs in
+            legacyReferenceScore(
+                candidate: lhs,
+                expectedWidth: expectedWidth,
+                expectedHeight: expectedHeight,
+                hasHorizontalSignal: hasHorizontalSignal,
+                hasVerticalSignal: hasVerticalSignal
+            ) < legacyReferenceScore(
+                candidate: rhs,
+                expectedWidth: expectedWidth,
+                expectedHeight: expectedHeight,
+                hasHorizontalSignal: hasHorizontalSignal,
+                hasVerticalSignal: hasVerticalSignal
+            )
+        }
+    }
+
+    private static func legacyReferenceScore(
+        candidate: CGSize,
+        expectedWidth: CGFloat,
+        expectedHeight: CGFloat,
+        hasHorizontalSignal: Bool,
+        hasVerticalSignal: Bool
+    ) -> CGFloat {
+        var score: CGFloat = 0
+        if hasHorizontalSignal {
+            score += abs(candidate.width - expectedWidth) / max(candidate.width, 1)
+        }
+        if hasVerticalSignal {
+            score += abs(candidate.height - expectedHeight) / max(candidate.height, 1)
+        }
+        return score
     }
 }
 
@@ -719,9 +952,17 @@ struct AppSettings: Codable, Equatable {
             DisplayIndicatorPlacement(
                 id: indicator.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? UUID().uuidString : indicator.id,
                 originX: indicator.originX < 0 ? indicator.originX : normalizedDockIndicatorOrigin(indicator.originX),
-                originY: indicator.originY < 0 ? indicator.originY : normalizedDockIndicatorOrigin(indicator.originY)
+                originY: indicator.originY < 0 ? indicator.originY : normalizedDockIndicatorOrigin(indicator.originY),
+                referenceScreenWidth: normalizedReferenceScreenLength(indicator.referenceScreenWidth),
+                referenceScreenHeight: normalizedReferenceScreenLength(indicator.referenceScreenHeight),
+                edgeAnchor: indicator.edgeAnchor
             )
         }
+    }
+
+    private func normalizedReferenceScreenLength(_ value: Double?) -> Double? {
+        guard let value, value.isFinite, value > 0 else { return nil }
+        return min(value, 100_000)
     }
 
     private static func normalizedImagePath(_ path: String?) -> String? {

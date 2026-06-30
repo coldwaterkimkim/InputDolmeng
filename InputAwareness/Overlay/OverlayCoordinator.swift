@@ -6,14 +6,19 @@ final class OverlayCoordinator {
         let displayID: CGDirectDisplayID
     }
 
-    var onDisplayIndicatorOriginChange: ((String, CGPoint) -> Void)?
+    private struct PanelKey: Hashable {
+        let displayID: CGDirectDisplayID
+        let indicatorID: String
+    }
+
+    var onDisplayIndicatorOriginChange: ((String, CGPoint, CGSize) -> Void)?
+    var onDisplayIndicatorReferenceScreenSizeInferred: ((CGSize) -> Void)?
 
     private var appSettings = AppSettings.makeDefaults()
-    private var displayPanels: [String: OverlayPanel] = [:]
+    private var displayPanels: [PanelKey: OverlayPanel] = [:]
     private var currentSnapshot = InputSourceSnapshot.unknown
     private var currentResolvedSettings = AppSettings.makeDefaults().resolvedIndicatorSettings(for: .unknown)
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
-    private var activeDisplayID: CGDirectDisplayID?
     private var isDockIndicatorVisible = true
     private var isDisplayIndicatorEditingEnabled = false
     private var screenEntries: [ScreenEntry] = []
@@ -96,29 +101,29 @@ final class OverlayCoordinator {
             guard let displayID = displayID(for: screen) else { return nil }
             return ScreenEntry(screen: screen, displayID: displayID)
         }
-
-        let activeDisplayIDs = Set(screenEntries.map(\.displayID))
-        if let activeDisplayID, !activeDisplayIDs.contains(activeDisplayID) {
-            self.activeDisplayID = nil
-        }
     }
 
     private func teardownPanels() {
         displayPanels.values.forEach { $0.close() }
         displayPanels.removeAll()
-        activeDisplayID = nil
     }
 
     private func syncDisplayPanelIDs() {
-        let activeIDs = Set(appSettings.global.displayIndicators.map(\.id))
+        let activeIndicatorIDs = Set(appSettings.global.displayIndicators.map(\.id))
+        let activeDisplayIDs = Set(screenEntries.map(\.displayID))
 
-        for (indicatorID, panel) in displayPanels where !activeIDs.contains(indicatorID) {
+        for (key, panel) in displayPanels
+            where !activeIndicatorIDs.contains(key.indicatorID) || !activeDisplayIDs.contains(key.displayID) {
             panel.close()
-            displayPanels.removeValue(forKey: indicatorID)
+            displayPanels.removeValue(forKey: key)
         }
     }
 
     private func positionDisplayIndicators() {
+        if screenEntries.isEmpty {
+            refreshScreenEntries()
+        }
+
         syncDisplayPanelIDs()
 
         guard shouldShowDisplayIndicators else {
@@ -126,28 +131,49 @@ final class OverlayCoordinator {
             return
         }
 
-        if screenEntries.isEmpty {
-            refreshScreenEntries()
-        }
-
-        guard let activeEntry = activeScreenEntry() else {
+        guard let referenceScreen = screenEntries.first?.screen else {
             hideDisplayPanels()
             return
         }
 
-        activeDisplayID = activeEntry.displayID
         let interactive = isDisplayIndicatorEditingEnabled
-        let renderedSettings = settingsForRendering(on: activeEntry.screen)
+        let renderedSettings = settingsForRendering(on: referenceScreen)
+        let indicatorSize = HaloView.visualSize(for: renderedSettings)
 
-        for indicator in appSettings.global.displayIndicators {
-            let panel = ensureDisplayPanel(id: indicator.id)
-            panel.updateResolvedSettings(renderedSettings)
-            panel.setInteractive(interactive)
-            panel.move(
-                to: displayIndicatorCenter(for: indicator, in: activeEntry.screen, settings: renderedSettings),
-                on: activeEntry.screen
-            )
+        if persistInferredLegacyReferenceSizeIfNeeded(indicatorSize: indicatorSize) {
+            return
         }
+
+        for entry in screenEntries {
+            let renderedSettings = settingsForRendering(on: entry.screen)
+
+            for indicator in appSettings.global.displayIndicators {
+                let key = PanelKey(displayID: entry.displayID, indicatorID: indicator.id)
+                let panel = ensureDisplayPanel(key: key)
+                panel.updateResolvedSettings(renderedSettings)
+                panel.setInteractive(interactive)
+                panel.move(
+                    to: displayIndicatorCenter(for: indicator, in: entry.screen, settings: renderedSettings),
+                    on: entry.screen
+                )
+            }
+        }
+    }
+
+    private func persistInferredLegacyReferenceSizeIfNeeded(indicatorSize: CGSize) -> Bool {
+        guard
+            appSettings.global.displayIndicators.contains(where: { $0.referenceScreenSize == nil }),
+            let referenceScreenSize = DisplayIndicatorGeometry.inferredLegacyReferenceScreenSize(
+                indicatorSize: indicatorSize,
+                candidateScreenSizes: screenEntries.map { $0.screen.frame.size },
+                allIndicators: appSettings.global.displayIndicators
+            )
+        else {
+            return false
+        }
+
+        onDisplayIndicatorReferenceScreenSizeInferred?(referenceScreenSize)
+        return onDisplayIndicatorReferenceScreenSizeInferred != nil
     }
 
     private func hideDisplayPanels() {
@@ -189,20 +215,20 @@ final class OverlayCoordinator {
         currentResolvedSettings = appSettings.resolvedIndicatorSettings(for: currentSnapshot.state)
     }
 
-    private func ensureDisplayPanel(id: String) -> OverlayPanel {
-        if let panel = displayPanels[id] {
+    private func ensureDisplayPanel(key: PanelKey) -> OverlayPanel {
+        if let panel = displayPanels[key] {
             return panel
         }
 
         let panel = OverlayPanel()
         panel.updateResolvedSettings(currentResolvedSettings)
         panel.onHaloDragged = { [weak self] centerPoint in
-            self?.handleDisplayHaloDragged(indicatorID: id, centerPoint: centerPoint)
+            self?.handleDisplayHaloDragged(indicatorID: key.indicatorID, centerPoint: centerPoint)
         }
         panel.onHaloDragEnded = { [weak self] centerPoint in
-            self?.handleDisplayHaloDragged(indicatorID: id, centerPoint: centerPoint)
+            self?.handleDisplayHaloDragged(indicatorID: key.indicatorID, centerPoint: centerPoint)
         }
-        displayPanels[id] = panel
+        displayPanels[key] = panel
         return panel
     }
 
@@ -231,26 +257,26 @@ final class OverlayCoordinator {
         in screen: NSScreen,
         indicatorSize: CGSize
     ) -> CGPoint {
-        let maxX = max(0, screen.frame.width - indicatorSize.width)
-        let maxY = max(0, screen.frame.height - indicatorSize.height)
+        let referenceScreenSize = DisplayIndicatorGeometry.referenceScreenSize(
+            for: indicator,
+            indicatorSize: indicatorSize,
+            targetScreenSize: screen.frame.size,
+            candidateScreenSizes: screenEntries.map { $0.screen.frame.size },
+            allIndicators: appSettings.global.displayIndicators
+        )
 
-        if indicator.originX < 0 || indicator.originY < 0 {
-            return CGPoint(
-                x: round(maxX / 2),
-                y: round(maxY / 2)
-            )
-        }
-
-        return CGPoint(
-            x: min(max(CGFloat(indicator.originX), 0), maxX),
-            y: min(max(CGFloat(indicator.originY), 0), maxY)
+        return DisplayIndicatorGeometry.origin(
+            for: indicator,
+            targetScreenSize: screen.frame.size,
+            indicatorSize: indicatorSize,
+            referenceScreenSize: referenceScreenSize
         )
     }
 
     private func handleDisplayHaloDragged(indicatorID: String, centerPoint: CGPoint) {
         guard let screen = screen(containing: centerPoint) else { return }
         let origin = displayIndicatorOrigin(from: centerPoint, in: screen)
-        onDisplayIndicatorOriginChange?(indicatorID, origin)
+        onDisplayIndicatorOriginChange?(indicatorID, origin, screen.frame.size)
     }
 
     private func screen(containing point: CGPoint) -> NSScreen? {

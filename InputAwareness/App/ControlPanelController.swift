@@ -916,6 +916,9 @@ final class ControlPanelController: NSWindowController, NSWindowDelegate, NSText
     private let globalOpacitySlider = NSSlider(value: 1.0, minValue: 0, maxValue: 1, target: nil, action: nil)
     private let globalOpacityValueLabel = NSTextField(labelWithString: "1.00")
     private let addDisplayIndicatorButton = NSButton(title: "Add Display Indicator", target: nil, action: nil)
+    private let removeDisplayIndicatorButton = NSButton(title: "Remove One", target: nil, action: nil)
+    private let fourCornerPresetButton = NSButton(title: "4 Corners", target: nil, action: nil)
+    private let eightEdgePresetButton = NSButton(title: "8 Edges", target: nil, action: nil)
     private let openDisplayIndicatorLayoutButton = NSButton(title: "Open Indicator Layout Window", target: nil, action: nil)
     private let resetDisplayIndicatorsButton = NSButton(title: "Reset to One Indicator", target: nil, action: nil)
     private let keyboardAccessInfoLabel = NSTextField(wrappingLabelWithString: "Keyboard input in other apps needs macOS Accessibility access.")
@@ -1040,6 +1043,7 @@ final class ControlPanelController: NSWindowController, NSWindowDelegate, NSText
         infoLabel.textColor = .tertiaryLabelColor
         infoLabel.preferredMaxLayoutWidth = 430
         configureGlobalSizeValueField()
+        configureDisplayIndicatorButtons()
 
         root.addArrangedSubview(statusLabel)
         root.addArrangedSubview(effectiveLabel)
@@ -1063,10 +1067,20 @@ final class ControlPanelController: NSWindowController, NSWindowDelegate, NSText
         dockButtons.alignment = .centerY
         dockButtons.spacing = 8
         dockButtons.addArrangedSubview(addDisplayIndicatorButton)
+        dockButtons.addArrangedSubview(removeDisplayIndicatorButton)
         dockButtons.addArrangedSubview(openDisplayIndicatorLayoutButton)
-        dockButtons.addArrangedSubview(resetDisplayIndicatorsButton)
         dockButtons.addArrangedSubview(NSView())
         appStack.addArrangedSubview(dockButtons)
+
+        let presetButtons = NSStackView()
+        presetButtons.orientation = .horizontal
+        presetButtons.alignment = .centerY
+        presetButtons.spacing = 8
+        presetButtons.addArrangedSubview(fourCornerPresetButton)
+        presetButtons.addArrangedSubview(eightEdgePresetButton)
+        presetButtons.addArrangedSubview(resetDisplayIndicatorsButton)
+        presetButtons.addArrangedSubview(NSView())
+        appStack.addArrangedSubview(presetButtons)
 
         keyboardAccessInfoLabel.font = .systemFont(ofSize: 10)
         keyboardAccessInfoLabel.textColor = .tertiaryLabelColor
@@ -1181,6 +1195,15 @@ final class ControlPanelController: NSWindowController, NSWindowDelegate, NSText
         addDisplayIndicatorButton.target = self
         addDisplayIndicatorButton.action = #selector(addDisplayIndicator)
 
+        removeDisplayIndicatorButton.target = self
+        removeDisplayIndicatorButton.action = #selector(removeDisplayIndicator)
+
+        fourCornerPresetButton.target = self
+        fourCornerPresetButton.action = #selector(applyFourCornerPreset)
+
+        eightEdgePresetButton.target = self
+        eightEdgePresetButton.action = #selector(applyEightEdgePreset)
+
         openDisplayIndicatorLayoutButton.target = self
         openDisplayIndicatorLayoutButton.action = #selector(openDisplayIndicatorLayout)
 
@@ -1218,6 +1241,7 @@ final class ControlPanelController: NSWindowController, NSWindowDelegate, NSText
         dockIdleSlider.doubleValue = settings.global.dockIndicatorIdleSeconds
         dockIdleValueLabel.stringValue = dockIdleLabel(for: settings.global.dockIndicatorIdleSeconds)
         displayIndicatorCountLabel.stringValue = "Display indicators: \(settings.global.displayIndicators.count)"
+        removeDisplayIndicatorButton.isEnabled = settings.global.displayIndicators.count > 1
         setGlobalSizeControls(to: settings.global.size)
         globalOpacitySlider.doubleValue = min(max(settings.global.opacity, 0), 1)
         globalOpacityValueLabel.stringValue = decimalLabel(for: settings.global.opacity)
@@ -1314,6 +1338,20 @@ final class ControlPanelController: NSWindowController, NSWindowDelegate, NSText
         globalSizeValueLabel.drawsBackground = true
         globalSizeValueLabel.controlSize = .small
         globalSizeValueLabel.focusRingType = .none
+    }
+
+    private func configureDisplayIndicatorButtons() {
+        for button in [
+            addDisplayIndicatorButton,
+            removeDisplayIndicatorButton,
+            fourCornerPresetButton,
+            eightEdgePresetButton,
+            openDisplayIndicatorLayoutButton,
+            resetDisplayIndicatorsButton,
+        ] {
+            button.bezelStyle = .rounded
+            button.controlSize = .small
+        }
     }
 
     private func setGlobalSizeControls(to size: Double) {
@@ -1474,6 +1512,46 @@ final class ControlPanelController: NSWindowController, NSWindowDelegate, NSText
             global.showsDockIndicator = true
             global.displayIndicators.append(.centeredDefault())
         }
+    }
+
+    @objc private func removeDisplayIndicator() {
+        settingsStore.updateGlobal { global in
+            guard global.displayIndicators.count > 1 else { return }
+            global.displayIndicators.removeLast()
+        }
+    }
+
+    @objc private func applyFourCornerPreset() {
+        applyDisplayIndicatorPreset(anchors: DisplayIndicatorEdgeAnchor.fourCorners)
+    }
+
+    @objc private func applyEightEdgePreset() {
+        applyDisplayIndicatorPreset(anchors: DisplayIndicatorEdgeAnchor.eightEdges)
+    }
+
+    private func applyDisplayIndicatorPreset(anchors: [DisplayIndicatorEdgeAnchor]) {
+        let referenceScreenSize = presetReferenceScreenSize()
+        let indicatorSize = currentDisplayIndicatorSize(fittingIn: referenceScreenSize)
+
+        settingsStore.updateGlobal { global in
+            global.showsDockIndicator = true
+            global.displayIndicators = DisplayIndicatorPlacement.preset(
+                anchors: anchors,
+                referenceScreenSize: referenceScreenSize,
+                indicatorSize: indicatorSize
+            )
+        }
+    }
+
+    private func presetReferenceScreenSize() -> CGSize {
+        let screen = window?.screen ?? NSScreen.main ?? NSScreen.screens.first
+        return screen?.frame.size ?? CGSize(width: 1440, height: 900)
+    }
+
+    private func currentDisplayIndicatorSize(fittingIn screenSize: CGSize) -> CGSize {
+        let resolved = settingsStore.settings.resolvedIndicatorSettings(for: currentSnapshot.state)
+        let fitted = HaloView.settings(resolved, fittingIn: screenSize)
+        return HaloView.visualSize(for: fitted)
     }
 
     @objc private func openDisplayIndicatorLayout() {

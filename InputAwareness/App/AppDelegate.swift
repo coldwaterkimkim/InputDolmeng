@@ -74,11 +74,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         userActivityMonitor.onKeyboardMonitoringAvailabilityChanged = { _ in
             // No UI sync needed yet; this keeps the hook available when authorization changes.
         }
-        overlayCoordinator.onDisplayIndicatorOriginChange = { [weak self] indicatorID, origin in
+        overlayCoordinator.onDisplayIndicatorOriginChange = { [weak self] indicatorID, origin, screenSize in
             self?.settingsStore.updateGlobal { global in
                 guard let index = global.displayIndicators.firstIndex(where: { $0.id == indicatorID }) else { return }
                 global.displayIndicators[index].originX = origin.x
                 global.displayIndicators[index].originY = origin.y
+                global.displayIndicators[index].referenceScreenWidth = Double(screenSize.width)
+                global.displayIndicators[index].referenceScreenHeight = Double(screenSize.height)
+                global.displayIndicators[index].edgeAnchor = nil
+            }
+        }
+        overlayCoordinator.onDisplayIndicatorReferenceScreenSizeInferred = { [weak self] screenSize in
+            self?.settingsStore.updateGlobal { global in
+                for index in global.displayIndicators.indices where global.displayIndicators[index].referenceScreenSize == nil {
+                    global.displayIndicators[index].referenceScreenWidth = Double(screenSize.width)
+                    global.displayIndicators[index].referenceScreenHeight = Double(screenSize.height)
+                }
             }
         }
 

@@ -213,7 +213,7 @@ final class DisplayIndicatorLayoutWindowController: NSWindowController, NSWindow
             guard let tokenView = tokenViews[indicator.id] else { continue }
             tokenView.configure(index: index + 1)
             let metrics = currentLayoutMetrics()
-            let previewOrigin = logicalPreviewOrigin(for: indicator, scaledIndicatorSize: metrics.scaledIndicatorSize)
+            let previewOrigin = logicalPreviewOrigin(for: indicator, indicatorSize: metrics.indicatorSize)
             let tokenFrame = visualTokenFrame(
                 fromLogicalPreviewOrigin: previewOrigin,
                 scaledIndicatorSize: metrics.scaledIndicatorSize,
@@ -267,35 +267,46 @@ final class DisplayIndicatorLayoutWindowController: NSWindowController, NSWindow
             guard let index = global.displayIndicators.firstIndex(where: { $0.id == indicatorID }) else { return }
             global.displayIndicators[index].originX = actualOrigin.x
             global.displayIndicators[index].originY = actualOrigin.y
+            global.displayIndicators[index].referenceScreenWidth = Double(targetScreenFrame.width)
+            global.displayIndicators[index].referenceScreenHeight = Double(targetScreenFrame.height)
+            global.displayIndicators[index].edgeAnchor = nil
         }
     }
 
-    private func currentLayoutMetrics() -> (scaledIndicatorSize: CGSize, tokenSize: CGFloat) {
+    private func currentLayoutMetrics() -> (indicatorSize: CGSize, scaledIndicatorSize: CGSize, tokenSize: CGFloat) {
         let snapshot = currentSnapshotProvider()
         let resolved = settingsStore.settings.resolvedIndicatorSettings(for: snapshot.state)
         let fitted = HaloView.settings(resolved, fittingIn: targetScreenFrame.size)
-        let preferredSize = HaloView.visualSize(for: fitted)
+        let indicatorSize = HaloView.visualSize(for: fitted)
         let scaledIndicatorSize = CGSize(
-            width: preferredSize.width * previewScale,
-            height: preferredSize.height * previewScale
+            width: indicatorSize.width * previewScale,
+            height: indicatorSize.height * previewScale
         )
         return (
+            indicatorSize: indicatorSize,
             scaledIndicatorSize: scaledIndicatorSize,
             tokenSize: min(max(max(scaledIndicatorSize.width, scaledIndicatorSize.height), Constants.tokenMinimumSize), Constants.tokenMaximumSize)
         )
     }
 
-    private func logicalPreviewOrigin(for indicator: DisplayIndicatorPlacement, scaledIndicatorSize: CGSize) -> CGPoint {
-        let maxX = max(0, previewCanvas.bounds.width - scaledIndicatorSize.width)
-        let maxY = max(0, previewCanvas.bounds.height - scaledIndicatorSize.height)
-
-        if indicator.originX < 0 || indicator.originY < 0 {
-            return CGPoint(x: round(maxX / 2), y: round(maxY / 2))
-        }
+    private func logicalPreviewOrigin(for indicator: DisplayIndicatorPlacement, indicatorSize: CGSize) -> CGPoint {
+        let referenceScreenSize = DisplayIndicatorGeometry.referenceScreenSize(
+            for: indicator,
+            indicatorSize: indicatorSize,
+            targetScreenSize: targetScreenFrame.size,
+            candidateScreenSizes: NSScreen.screens.map { $0.frame.size },
+            allIndicators: settingsStore.settings.global.displayIndicators
+        )
+        let screenOrigin = DisplayIndicatorGeometry.origin(
+            for: indicator,
+            targetScreenSize: targetScreenFrame.size,
+            indicatorSize: indicatorSize,
+            referenceScreenSize: referenceScreenSize
+        )
 
         return CGPoint(
-            x: min(max(CGFloat(indicator.originX) * previewScale, 0), maxX),
-            y: min(max(CGFloat(indicator.originY) * previewScale, 0), maxY)
+            x: screenOrigin.x * previewScale,
+            y: screenOrigin.y * previewScale
         )
     }
 

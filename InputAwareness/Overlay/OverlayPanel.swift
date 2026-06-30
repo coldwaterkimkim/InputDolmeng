@@ -14,12 +14,18 @@ private final class OverlayRootView: NSView {
 }
 
 final class OverlayPanel: NSPanel {
+    private struct PanelLayout {
+        let frame: CGRect
+        let haloFrame: CGRect
+    }
+
     private let rootView = OverlayRootView()
     private let haloView = HaloView(frame: .zero)
     private var resolvedSettings = AppSettings.makeDefaults().resolvedIndicatorSettings(for: .unknown)
     private var lastCompatibilityMode: OverlayCompatibilityMode?
     private var lastFrameOrigin = CGPoint(x: -.greatestFiniteMagnitude, y: -.greatestFiniteMagnitude)
     private var lastFrameSize = CGSize.zero
+    private var lastHaloFrame = CGRect.null
     private var currentCenterPoint: CGPoint?
     private var currentScreen: NSScreen?
 
@@ -50,7 +56,7 @@ final class OverlayPanel: NSPanel {
         contentView = rootView
 
         haloView.frame = rootView.bounds
-        haloView.autoresizingMask = [.width, .height]
+        haloView.autoresizingMask = []
         haloView.onDragChanged = { [weak self] localCenterPoint in
             self?.forwardDrag(localCenterPoint, ended: false)
         }
@@ -101,18 +107,22 @@ final class OverlayPanel: NSPanel {
             return
         }
 
-        let targetFrame = frameFor(centerPoint: centerPoint, on: screen)
-        if lastFrameOrigin == targetFrame.origin, lastFrameSize == targetFrame.size, isVisible {
+        let layout = layoutFor(centerPoint: centerPoint, on: screen)
+        if lastFrameOrigin == layout.frame.origin,
+           lastFrameSize == layout.frame.size,
+           lastHaloFrame == layout.haloFrame,
+           isVisible {
             return
         }
 
-        setFrame(targetFrame, display: false)
+        apply(layout: layout)
         if !isVisible {
             orderFrontRegardless()
         }
 
-        lastFrameOrigin = targetFrame.origin
-        lastFrameSize = targetFrame.size
+        lastFrameOrigin = layout.frame.origin
+        lastFrameSize = layout.frame.size
+        lastHaloFrame = layout.haloFrame
     }
 
     func hide() {
@@ -122,6 +132,7 @@ final class OverlayPanel: NSPanel {
         }
         lastFrameOrigin = CGPoint(x: -.greatestFiniteMagnitude, y: -.greatestFiniteMagnitude)
         lastFrameSize = .zero
+        lastHaloFrame = .null
     }
 
     func setInteractive(_ isEnabled: Bool) {
@@ -136,46 +147,69 @@ final class OverlayPanel: NSPanel {
     private func relayoutCurrentPosition(force: Bool) {
         guard let currentCenterPoint, let currentScreen else { return }
 
-        let targetFrame = frameFor(centerPoint: currentCenterPoint, on: currentScreen)
-        if !force, lastFrameOrigin == targetFrame.origin, lastFrameSize == targetFrame.size, isVisible {
+        let layout = layoutFor(centerPoint: currentCenterPoint, on: currentScreen)
+        if !force,
+           lastFrameOrigin == layout.frame.origin,
+           lastFrameSize == layout.frame.size,
+           lastHaloFrame == layout.haloFrame,
+           isVisible {
             return
         }
 
-        setFrame(targetFrame, display: false)
+        apply(layout: layout)
         if isVisible {
             orderFrontRegardless()
         }
 
-        lastFrameOrigin = targetFrame.origin
-        lastFrameSize = targetFrame.size
+        lastFrameOrigin = layout.frame.origin
+        lastFrameSize = layout.frame.size
+        lastHaloFrame = layout.haloFrame
     }
 
-    private func frameFor(centerPoint: CGPoint, on screen: NSScreen) -> CGRect {
-        let size = haloView.preferredSize
+    private func layoutFor(centerPoint: CGPoint, on screen: NSScreen) -> PanelLayout {
+        let panelSize = haloView.preferredSize
+        let visualSize = HaloView.visualSize(for: resolvedSettings)
         let padding = HaloView.renderingPadding(for: resolvedSettings)
-        let unclampedOrigin = CGPoint(
-            x: centerPoint.x - (size.width / 2),
-            y: centerPoint.y - (size.height / 2)
+        let desiredVisualOrigin = CGPoint(
+            x: centerPoint.x - (visualSize.width / 2),
+            y: centerPoint.y - (visualSize.height / 2)
         )
 
-        let minX = screen.frame.minX - padding
-        let minY = screen.frame.minY - padding
-        let maxX = screen.frame.maxX - size.width + padding
-        let maxY = screen.frame.maxY - size.height + padding
-        let clampedOrigin = CGPoint(
-            x: clamped(unclampedOrigin.x, min: minX, max: maxX),
-            y: clamped(unclampedOrigin.y, min: minY, max: maxY)
+        let visualOrigin = CGPoint(
+            x: clamped(desiredVisualOrigin.x, min: screen.frame.minX, max: screen.frame.maxX - visualSize.width),
+            y: clamped(desiredVisualOrigin.y, min: screen.frame.minY, max: screen.frame.maxY - visualSize.height)
+        )
+        let preferredPanelOrigin = CGPoint(
+            x: visualOrigin.x - padding,
+            y: visualOrigin.y - padding
+        )
+        let panelOrigin = CGPoint(
+            x: clamped(preferredPanelOrigin.x, min: screen.frame.minX, max: screen.frame.maxX - panelSize.width),
+            y: clamped(preferredPanelOrigin.y, min: screen.frame.minY, max: screen.frame.maxY - panelSize.height)
+        )
+        let roundedPanelOrigin = CGPoint(
+            x: round(panelOrigin.x),
+            y: round(panelOrigin.y)
+        )
+        let haloOrigin = CGPoint(
+            x: round(visualOrigin.x - roundedPanelOrigin.x - padding),
+            y: round(visualOrigin.y - roundedPanelOrigin.y - padding)
         )
 
-        return CGRect(
-            origin: CGPoint(x: round(clampedOrigin.x), y: round(clampedOrigin.y)),
-            size: size
+        return PanelLayout(
+            frame: CGRect(origin: roundedPanelOrigin, size: panelSize),
+            haloFrame: CGRect(origin: haloOrigin, size: panelSize)
         )
     }
 
     private func clamped(_ value: CGFloat, min lowerBound: CGFloat, max upperBound: CGFloat) -> CGFloat {
-        guard lowerBound <= upperBound else { return value }
+        guard lowerBound <= upperBound else { return lowerBound }
         return Swift.min(Swift.max(value, lowerBound), upperBound)
+    }
+
+    private func apply(layout: PanelLayout) {
+        setFrame(layout.frame, display: false)
+        haloView.frame = layout.haloFrame
     }
 
     private func forwardDrag(_ localCenterPoint: CGPoint, ended: Bool) {
