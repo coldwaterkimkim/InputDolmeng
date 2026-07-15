@@ -1,4 +1,133 @@
 import AppKit
+import ApplicationServices
+
+private enum FullScreenSpaceDetector {
+    private static let fullScreenAttribute = "AXFullScreen" as CFString
+    private static let frameTolerance: CGFloat = 2
+    private static let fullScreenPresentationLayer = Int(CGWindowLevelForKey(.statusWindow)) + 1
+
+    static func isFullScreenWindowVisible() -> Bool {
+        guard let windowInfo = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return false
+        }
+
+        let currentProcessID = ProcessInfo.processInfo.processIdentifier
+        var visibleFramesByProcess: [pid_t: [CGRect]] = [:]
+        var presentationMarkerProcesses: Set<pid_t> = []
+
+        for info in windowInfo {
+            guard
+                let processID = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                processID != currentProcessID,
+                let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue,
+                let bounds = info[kCGWindowBounds as String] as? [String: Any],
+                let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary)
+            else {
+                continue
+            }
+
+            if layer == 0 {
+                visibleFramesByProcess[processID, default: []].append(frame)
+            } else if
+                layer == fullScreenPresentationLayer,
+                (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue == 0,
+                frame.height <= 100,
+                NSScreen.screens.contains(where: { abs($0.frame.width - frame.width) <= frameTolerance })
+            {
+                // macOS adds this transparent, app-owned menu-bar presentation window
+                // only while that app is occupying a native full-screen Space.
+                presentationMarkerProcesses.insert(processID)
+            }
+        }
+
+        if presentationMarkerProcesses.contains(where: { visibleFramesByProcess[$0]?.isEmpty == false }) {
+            return true
+        }
+
+        for (processID, visibleFrames) in visibleFramesByProcess {
+            let application = AXUIElementCreateApplication(processID)
+            var windowsValue: CFTypeRef?
+            guard
+                AXUIElementCopyAttributeValue(
+                    application,
+                    kAXWindowsAttribute as CFString,
+                    &windowsValue
+                ) == .success,
+                let windows = windowsValue as? [AXUIElement]
+            else {
+                continue
+            }
+
+            for window in windows where isFullScreen(window) {
+                guard let accessibilityFrame = frame(of: window) else { continue }
+                if visibleFrames.contains(where: { approximatelyEqual($0, accessibilityFrame) }) {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    private static func isFullScreen(_ window: AXUIElement) -> Bool {
+        var value: CFTypeRef?
+        guard
+            AXUIElementCopyAttributeValue(window, fullScreenAttribute, &value) == .success,
+            let number = value as? NSNumber
+        else {
+            return false
+        }
+
+        return number.boolValue
+    }
+
+    private static func frame(of window: AXUIElement) -> CGRect? {
+        var positionValue: CFTypeRef?
+        var sizeValue: CFTypeRef?
+
+        guard
+            AXUIElementCopyAttributeValue(
+                window,
+                kAXPositionAttribute as CFString,
+                &positionValue
+            ) == .success,
+            AXUIElementCopyAttributeValue(
+                window,
+                kAXSizeAttribute as CFString,
+                &sizeValue
+            ) == .success,
+            let positionValue,
+            let sizeValue,
+            CFGetTypeID(positionValue) == AXValueGetTypeID(),
+            CFGetTypeID(sizeValue) == AXValueGetTypeID()
+        else {
+            return nil
+        }
+
+        let positionAXValue = positionValue as! AXValue
+        let sizeAXValue = sizeValue as! AXValue
+        var position = CGPoint.zero
+        var size = CGSize.zero
+        guard
+            AXValueGetValue(positionAXValue, .cgPoint, &position),
+            AXValueGetValue(sizeAXValue, .cgSize, &size)
+        else {
+            return nil
+        }
+
+        return CGRect(origin: position, size: size)
+    }
+
+    private static func approximatelyEqual(_ lhs: CGRect, _ rhs: CGRect) -> Bool {
+        abs(lhs.minX - rhs.minX) <= frameTolerance
+            && abs(lhs.minY - rhs.minY) <= frameTolerance
+            && abs(lhs.width - rhs.width) <= frameTolerance
+            && abs(lhs.height - rhs.height) <= frameTolerance
+    }
+}
 
 final class OverlayCoordinator {
     private struct ScreenEntry {
@@ -21,12 +150,15 @@ final class OverlayCoordinator {
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
     private var isDockIndicatorVisible = true
     private var isDisplayIndicatorEditingEnabled = false
+    private var isFullScreenSuppressed = false
     private var screenEntries: [ScreenEntry] = []
 
     func start() {
         refreshScreenEntries()
         addObserver(center: NotificationCenter.default, name: NSApplication.didChangeScreenParametersNotification)
         addObserver(center: NSWorkspace.shared.notificationCenter, name: NSWorkspace.activeSpaceDidChangeNotification)
+        addObserver(center: NSWorkspace.shared.notificationCenter, name: NSWorkspace.didActivateApplicationNotification)
+        refreshFullScreenSuppression()
         positionDisplayIndicators()
     }
 
@@ -93,7 +225,19 @@ final class OverlayCoordinator {
 
     private func handleEnvironmentChange() {
         refreshScreenEntries()
+        refreshFullScreenSuppression()
         positionDisplayIndicators()
+
+        // Full-screen attributes can settle just after the Space transition notification.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard let self else { return }
+            self.refreshFullScreenSuppression()
+            self.positionDisplayIndicators()
+        }
+    }
+
+    private func refreshFullScreenSuppression() {
+        isFullScreenSuppressed = FullScreenSpaceDetector.isFullScreenWindowVisible()
     }
 
     private func refreshScreenEntries() {
@@ -191,7 +335,8 @@ final class OverlayCoordinator {
     }
 
     private var shouldShowDisplayIndicators: Bool {
-        currentResolvedSettings.shouldDisplay
+        !isFullScreenSuppressed
+            && currentResolvedSettings.shouldDisplay
             && (
                 appSettings.global.showsDockIndicator
                     || appSettings.global.alwaysShowsDockIndicator

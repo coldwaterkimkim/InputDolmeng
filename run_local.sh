@@ -4,7 +4,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_NAME="울트라돌멩의 인풋소스인디케이터"
-APP_PATH="$ROOT_DIR/build/$APP_NAME.app"
+APP_PATH="${TMPDIR:-/tmp}/$APP_NAME.app"
 LEGACY_APP_PATH="/tmp/InputAwareness.app"
 ICON_PATH="$ROOT_DIR/InputAwareness/Resources/AppIcon.icns"
 
@@ -48,4 +48,4 @@ chmod +x "$APP_PATH/Contents/MacOS/InputAwareness"
 xattr -cr "$APP_PATH"
 codesign --force --deep --sign - "$APP_PATH"
 
-open "$APP_PATH"
+open -n "$APP_PATH"

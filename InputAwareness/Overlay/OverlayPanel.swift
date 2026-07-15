@@ -47,7 +47,9 @@ final class OverlayPanel: NSPanel {
         ignoresMouseEvents = true
         hidesOnDeactivate = false
         animationBehavior = .none
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        // Keep the indicator available across ordinary Spaces, but let macOS remove it
+        // from another app's full-screen Space and restore it when that Space closes.
+        collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
 
         rootView.frame = CGRect(origin: .zero, size: initialSize)
         rootView.autoresizingMask = [.width, .height]
