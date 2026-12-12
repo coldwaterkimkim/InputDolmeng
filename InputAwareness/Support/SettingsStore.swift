@@ -12,7 +12,7 @@ final class SettingsStore {
     private let userDefaults: UserDefaults
     private let storageKey: String
     private let encoder: JSONEncoder
-    private let decoder: JSONDecoder
+    private var originalToPreserve: Data?
 
     private(set) var settings: AppSettings
     private var saveTimer: Timer?
@@ -24,23 +24,17 @@ final class SettingsStore {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         self.encoder = encoder
-        self.decoder = JSONDecoder()
-        self.settings = SettingsStore.normalize(SettingsStore.load(
-            from: userDefaults,
-            storageKey: storageKey,
-            decoder: decoder
-        ) ?? AppSettings.makeDefaults())
+        let loaded = Self.load(from: userDefaults, storageKey: storageKey)
+        settings = loaded.settings
+        originalToPreserve = loaded.original
     }
 
     func reload() {
         flushPendingChanges()
-        let loaded = Self.normalize(Self.load(
-            from: userDefaults,
-            storageKey: storageKey,
-            decoder: decoder
-        ) ?? AppSettings.makeDefaults())
-        guard loaded != settings else { return }
-        settings = loaded
+        let loaded = Self.load(from: userDefaults, storageKey: storageKey)
+        originalToPreserve = loaded.original
+        guard loaded.settings != settings else { return }
+        settings = loaded.settings
         notifyObservers()
     }
 
@@ -84,7 +78,7 @@ final class SettingsStore {
     }
 
     private func apply(_ draft: AppSettings, dragging: Bool = false) {
-        let next = Self.normalize(draft)
+        let next = draft.normalizedIndependentSources()
         guard next != settings else { return }
         settings = next
         if dragging {
@@ -120,19 +114,24 @@ final class SettingsStore {
     }
 
     private func persist(_ settings: AppSettings) {
+        let json: String?
         if settings == AppSettings.makeDefaults() {
+            json = nil
+        } else {
+            guard let data = try? encoder.encode(settings) else { return }
+            json = String(decoding: data, as: UTF8.self)
+        }
+        // Reading preferences never rewrites them. Keep one local copy of the
+        // last damaged input just before a successful edit replaces it.
+        if let originalToPreserve {
+            userDefaults.set(originalToPreserve, forKey: storageKey + ".beforeRecovery")
+            self.originalToPreserve = nil
+        }
+        if let json {
+            userDefaults.set(json, forKey: storageKey)
+        } else {
             userDefaults.removeObject(forKey: storageKey)
-            return
         }
-
-        guard
-            let data = try? encoder.encode(settings),
-            let jsonString = String(data: data, encoding: .utf8)
-        else {
-            return
-        }
-
-        userDefaults.set(jsonString, forKey: storageKey)
     }
 
     private func notifyObservers() {
@@ -144,19 +143,10 @@ final class SettingsStore {
         )
     }
 
-    private static func load(from userDefaults: UserDefaults, storageKey: String, decoder: JSONDecoder) -> AppSettings? {
-        if let jsonString = userDefaults.string(forKey: storageKey), let data = jsonString.data(using: .utf8) {
-            return try? decoder.decode(AppSettings.self, from: data)
-        }
-
-        if let legacyData = userDefaults.data(forKey: storageKey) {
-            return try? decoder.decode(AppSettings.self, from: legacyData)
-        }
-
-        return nil
-    }
-
-    private static func normalize(_ settings: AppSettings) -> AppSettings {
-        settings.normalizedIndependentSources()
+    private static func load(from defaults: UserDefaults, storageKey: String) -> (settings: AppSettings, original: Data?) {
+        guard let data = defaults.string(forKey: storageKey).map({ Data($0.utf8) })
+                ?? defaults.data(forKey: storageKey) else { return (.makeDefaults(), nil) }
+        let loaded = AppSettings.readStored(data)
+        return (loaded.settings, loaded.recovered ? data : nil)
     }
 }

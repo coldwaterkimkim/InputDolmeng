@@ -15,6 +15,15 @@ if [[ -z "$identity" || "$identity" == '-' ]]; then
   exit 1
 fi
 
+# Reject an unrelated path before --force can replace its existing signature.
+[[ -d "$bundle" && ! -L "$bundle" ]] || { print -u2 'Expected a local app bundle.'; exit 1; }
+helper_id=com.codex.InputAwareness.CaretHelper
+bundle_id="$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$bundle/Contents/Info.plist")"
+case "$bundle_id" in
+  com.codex.InputAwareness|com.codex.InputAwareness.local|"$helper_id") ;;
+  *) print -u2 "Unrecognized bundle identifier: $bundle_id"; exit 1 ;;
+esac
+
 /usr/bin/codesign --force --timestamp=none --sign "$identity" "$bundle"
 team="$(/usr/bin/codesign -dv "$bundle" 2>&1 | /usr/bin/awk -F= '/^TeamIdentifier=/ { print $2 }')"
 [[ "$team" =~ '^[A-Z0-9]+$' ]] || { print -u2 'Missing signing team.'; exit 1; }
@@ -23,13 +32,7 @@ verify_identity() {
     -R="anchor apple generic and certificate leaf[subject.OU] = \"$team\" and identifier \"$2\"" "$1"
 }
 
-helper_id=com.codex.InputAwareness.CaretHelper
-bundle_id="$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$bundle/Contents/Info.plist")"
-case "$bundle_id" in
-  com.codex.InputAwareness|com.codex.InputAwareness.local)
-    verify_identity "$bundle/Contents/Library/Input Methods/InputDolmengCaretHelper.app" "$helper_id"
-    ;;
-  "$helper_id") ;;
-  *) print -u2 "Unrecognized bundle identifier: $bundle_id"; exit 1 ;;
-esac
+if [[ "$bundle_id" != "$helper_id" ]]; then
+  verify_identity "$bundle/Contents/Library/Input Methods/InputDolmengCaretHelper.app" "$helper_id"
+fi
 verify_identity "$bundle" "$bundle_id"

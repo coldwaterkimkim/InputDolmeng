@@ -4,10 +4,18 @@ import Carbon
 /// Count storage writes without reading the user's settings or creating a persistent suite.
 private final class TestDefaults: UserDefaults {
     var value: Any?
+    var recoveryCopy: Data?
     var writes = 0
     override func string(forKey key: String) -> String? { value as? String }
     override func data(forKey key: String) -> Data? { value as? Data }
-    override func set(_ newValue: Any?, forKey key: String) { value = newValue; writes += 1 }
+    override func set(_ newValue: Any?, forKey key: String) {
+        if key == "InputAwareness.settings.beforeRecovery" {
+            recoveryCopy = newValue as? Data
+        } else {
+            value = newValue
+        }
+        writes += 1
+    }
     override func removeObject(forKey key: String) { value = nil; writes += 1 }
 }
 
@@ -81,6 +89,104 @@ private func checkSettings() throws {
     print("PASS settings: legacy migration, layout, opacity, 120 live drag updates → 1 write, timeout, interleaved edit")
 }
 
+private func checkRecovery() throws {
+    typealias Map = [String: Any]
+    var good = AppSettings.makeDefaults()
+    good.global.placementMode = .followCaret
+    good.global.showsDockIndicator = true
+    good.global.size = 29
+    good.global.displayIndicators = DisplayIndicatorPlacement.preset(
+        anchors: DisplayIndicatorEdgeAnchor.eightEdges,
+        referenceScreenSize: CGSize(width: 1440, height: 900), indicatorSize: CGSize(width: 29, height: 23))
+    good.perSource.english.style = .dot
+    good.perSource.korean.customImagePath = "/test/keep.png"
+    good.perSource.korean.generatedBadge = GeneratedIndicatorBadgeSettings(text: "테스트")
+    let valid = try JSONEncoder().encode(good)
+    let defaults = TestDefaults()
+    defaults.value = valid
+    let store = SettingsStore(userDefaults: defaults)
+    precondition(store.settings == good && defaults.writes == 0)
+
+    var config = try JSONSerialization.jsonObject(with: valid) as! Map
+    var global = config["global"] as! Map
+    var items = global["displayIndicators"] as! [Map]
+    items[2]["originX"] = "invalid"
+    items[3]["referenceScreenHeight"] = "bad reference"
+    global["displayIndicators"] = items
+    global["alwaysShowToggleShortcut"] = ["keyCode": -1]
+    global["opacity"] = "unreadable"
+    config["global"] = global
+    var sources = config["perSource"] as! Map
+    var ko = sources["korean"] as! Map
+    ko["generatedBadge"] = ["text": "테스트", "cornerRadius": "bad radius"]
+    sources["korean"] = ko
+    sources["unknown"] = nil
+    config["perSource"] = sources
+    let damaged = try JSONSerialization.data(withJSONObject: config)
+    precondition((try? JSONDecoder().decode(AppSettings.self, from: damaged)) == nil)
+    defaults.value = String(decoding: damaged, as: UTF8.self)
+    store.reload()
+    precondition(defaults.writes == 0 && defaults.recoveryCopy == nil)
+    let recovered = store.settings
+    precondition(recovered.global.placementMode == .followCaret && recovered.global.showsDockIndicator)
+    precondition(recovered.global.displayIndicators.map(\.id) ==
+        good.global.displayIndicators.enumerated().compactMap { $0.offset == 2 ? nil : $0.element.id })
+    precondition(recovered.global.displayIndicators[2].referenceScreenHeight == nil)
+    precondition(recovered.global.alwaysShowToggleShortcut == .defaultAlwaysShowToggle)
+    precondition(recovered.perSource.english == good.perSource.english)
+    precondition(recovered.perSource.korean == good.perSource.korean)
+    precondition(recovered.perSource.unknown.size == 29)
+    store.updateGlobal { $0.dockIndicatorIdleSeconds = 31 }
+    precondition(defaults.recoveryCopy == damaged && defaults.writes == 2)
+    store.updateGlobal { $0.dockIndicatorIdleSeconds = 21 }
+    precondition(defaults.writes == 3 && SettingsStore(userDefaults: defaults).settings == store.settings)
+
+    defaults.value = valid
+    store.reload()
+    defaults.value = Data("{".utf8)
+    store.reload()
+    precondition(store.settings == .makeDefaults() && defaults.writes == 3)
+    store.updateGlobal { $0.masterEnabled = false }
+    precondition(defaults.recoveryCopy == Data("{".utf8))
+    precondition(SettingsStore(userDefaults: defaults).settings == store.settings)
+
+    global["masterEnabled"] = "not a boolean"
+    config["global"] = global
+    defaults.value = try JSONSerialization.data(withJSONObject: config)
+    store.reload()
+    precondition(!store.settings.global.masterEnabled)
+    // Returning to a clean value before the next edit must cancel the pending backup.
+    defaults.value = valid
+    store.reload()
+    store.resetToDefaults()
+    precondition(defaults.value == nil && defaults.recoveryCopy == Data("{".utf8))
+
+    // A finite JSON number can still trap when a settings label converts it
+    // to integer points or percent. Keep valid custom sizes above the slider.
+    var extremes = good
+    extremes.global.size = 1e21
+    extremes.perSource.korean.size = Double.greatestFiniteMagnitude
+    extremes.perSource.english.size = 615
+    extremes.perSource.english.opacity = -0.2
+    extremes.perSource.unknown.opacity = 1e308
+    let oversized = try JSONEncoder().encode(extremes)
+    defaults.value = oversized
+    store.reload()
+    let safe = store.settings
+    precondition(safe.global.size == safe.global.style.fallbackSize)
+    precondition(safe.perSource.english.size == 615 && safe.perSource.english.opacity == 0)
+    precondition(safe.perSource.unknown.opacity == 1)
+    for source in InputSourceState.allCases {
+        let displayed = safe.resolvedIndicatorSettings(for: source)
+        precondition(safe.perSource[source].size == displayed.size && Int(exactly: displayed.size) != nil)
+        precondition(safe.perSource[source].opacity == displayed.opacity)
+    }
+    store.updateGlobal { $0.dockIndicatorIdleSeconds = 32 }
+    precondition(defaults.recoveryCopy == oversized)
+    precondition(SettingsStore(userDefaults: defaults).settings == store.settings)
+    print("PASS recovery: independent fields, preserved positions, strict import, original retained on first write")
+}
+
 private func checkLanguages() {
     let classify = InputSourceMonitor.classifyState
     precondition(classify("test", ["ko-KR", "en"]) == .korean)
@@ -122,6 +228,56 @@ private func checkLanguages() {
     print("PASS language samples and \(checked) tagged layouts (\(layouts.count) installed)")
 }
 
+private func checkLifecycle() {
+    // Only local notifications are posted. No system sleep, active input
+    // service, visible panel, user settings, or global shortcut is needed.
+    _ = NSApplication.shared
+    let defaults = TestDefaults()
+    let store = SettingsStore(userDefaults: defaults)
+    store.updateGlobal {
+        $0.masterEnabled = false
+        $0.showsMenuBarIcon = false
+        $0.placementMode = .followCaret
+    }
+    let monitor = InputSourceMonitor()
+    let center = NSWorkspace.shared.notificationCenter
+    let delegate = AppDelegate(settingsStore: store, inputSourceMonitor: monitor)
+    let launch = Notification(name: NSApplication.didFinishLaunchingNotification)
+    let quit = Notification(name: NSApplication.willTerminateNotification)
+    delegate.applicationDidFinishLaunching(launch)
+    var starts = 0
+    let downstream = monitor.onSnapshotChange
+    monitor.onSnapshotChange = { snapshot in
+        starts += 1
+        downstream?(snapshot)
+    }
+    func sleepNow() { center.post(name: NSWorkspace.willSleepNotification, object: nil) }
+    func wakeNow() { center.post(name: NSWorkspace.didWakeNotification, object: nil) }
+    sleepNow()
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.03))
+    precondition(starts == 0, "deferred launch must not restart a sleeping session")
+    wakeNow()
+    wakeNow()
+    precondition(starts == 1)
+    for cycle in 1...12 {
+        defaults.writes = 0
+        store.updatePlacementWhileDragging { $0.displayIndicators[0].originY = Double(cycle) }
+        precondition(defaults.writes == 0)
+        sleepNow()
+        sleepNow()
+        precondition(defaults.writes == 1)
+        precondition(SettingsStore(userDefaults: defaults).settings == store.settings)
+        wakeNow()
+        precondition(starts == cycle + 1)
+    }
+    sleepNow()
+    delegate.applicationWillTerminate(quit)
+    wakeNow()
+    precondition(starts == 13)
+    precondition(NSApp.windows.allSatisfy { !$0.isVisible })
+    print("PASS lifecycle: sleep during launch, 12 sleep/wake cycles, pending edit flush and quit while asleep")
+}
+
 private func checkHotKeys() {
     // Two monitors compete for the same test key. No key events are generated.
     let first = GlobalHotKeyMonitor(), other = GlobalHotKeyMonitor()
@@ -136,9 +292,16 @@ private func checkHotKeys() {
     precondition(!other.start(shortcut: a) && !other.isAvailable)
     precondition(first.start(shortcut: b) && first.start(shortcut: b))
     precondition(other.start(shortcut: a) && other.isAvailable)
-    print("PASS Carbon shortcut conflict, old binding retained, retry and cleanup")
+    other.stop()
+    var retiring: GlobalHotKeyMonitor? = GlobalHotKeyMonitor()
+    precondition(retiring!.start(shortcut: a))
+    retiring = nil
+    precondition(other.start(shortcut: a))
+    print("PASS Carbon shortcut conflict, old binding retained, retry and automatic cleanup")
 }
 
 try checkSettings()
+try checkRecovery()
 checkLanguages()
 checkHotKeys()
+checkLifecycle()

@@ -8,7 +8,7 @@ enum Fixture {
     static let directory = root.appendingPathComponent("service", isDirectory: true)
     static let socketDirectory = root.appendingPathComponent("ipc", isDirectory: true)
     static let installed = directory.appendingPathComponent("InputDolmengCaretHelper.app", isDirectory: true)
-    static var trusted = true, enabled = true, selected = true, registered = true
+    static var trusted = true, secure = false, enabled = true, selected = true, registered = true
     static var failRegister = false, failLaunch = false, refuseCleanup = false, hangOnQuit = false
     static var launchCount = 0, registerCount = 0, selectionCount = 0, selectionFailures = 0
     static var selectionError: OSStatus = paramErr
@@ -19,6 +19,7 @@ enum Fixture {
 typealias OSStatus = Int32
 let noErr: OSStatus = 0, paramErr: OSStatus = -50
 func AXIsProcessTrusted() -> Bool { Fixture.trusted }
+func IsSecureEventInputEnabled() -> Bool { Fixture.secure }
 final class TISInputSource {}
 let kTISPropertyBundleID = "bundle" as CFString
 let kTISPropertyInputSourceID = "id" as CFString
@@ -102,6 +103,9 @@ final class NSRunningApplication {
 
 final class NSWorkspace {
     static let shared = NSWorkspace()
+    let notificationCenter = NotificationCenter()
+    static let willSleepNotification = Notification.Name("TestWillSleep")
+    static let didWakeNotification = Notification.Name("TestDidWake")
     final class OpenConfiguration { var activates = true, addsToRecentItems = true }
 
     func openApplication(at url: URL, configuration: OpenConfiguration,

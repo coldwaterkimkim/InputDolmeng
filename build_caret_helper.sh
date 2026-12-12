@@ -13,9 +13,13 @@ case "${output:A:h}" in
 esac
 mkdir -p "${output:h}"
 stage="$(mktemp -d "${output:h}/.inputdolmeng-palette.XXXXXX")"
+published=false
 cleanup_stage() {
-  if [[ -d "$stage/previous.app" && ! -d "$output" ]]; then
-    mv "$stage/previous.app" "$output" || { print -u2 "Previous helper retained in $stage"; return 1; }
+  if [[ "$published" == false && -d "$stage/previous.app" ]]; then
+    if [[ -e "$output" || -L "$output" ]] || ! mv "$stage/previous.app" "$output"; then
+      print -u2 "Previous helper retained in $stage"
+      return 1
+    fi
   fi
   /usr/bin/find "$stage" -depth -delete
 }
@@ -44,4 +48,6 @@ if [[ -e "$output" ]]; then
   [[ "$old_id" == 'com.codex.InputAwareness.CaretHelper' ]] || { print -u2 'Unrecognized output bundle'; exit 2; }
   mv "$output" "$stage/previous.app"
 fi
+[[ ! -e "$output" && ! -L "$output" ]] || { print -u2 'Helper output changed during the build.'; exit 1; }
 mv "$bundle" "$output"
+published=true

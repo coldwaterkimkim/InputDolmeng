@@ -1,72 +1,5 @@
 import AppKit
 
-/// Main-thread cache shared by geometry queries, fixed panels and the caret panel.
-/// The tiny recency list has hard limits, including for invalid files.
-final class IndicatorImageCache {
-    static let shared = IndicatorImageCache()
-
-    private struct Stamp: Equatable {
-        let device: dev_t
-        let inode: ino_t
-        let size: off_t
-        let modifiedSeconds: time_t
-        let modifiedNanoseconds: Int
-        let changedSeconds: time_t
-        let changedNanoseconds: Int
-
-        init?(_ path: String) {
-            var info = stat()
-            guard stat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
-            device = info.st_dev
-            inode = info.st_ino
-            size = info.st_size
-            modifiedSeconds = info.st_mtimespec.tv_sec
-            modifiedNanoseconds = info.st_mtimespec.tv_nsec
-            changedSeconds = info.st_ctimespec.tv_sec
-            changedNanoseconds = info.st_ctimespec.tv_nsec
-        }
-    }
-
-    private struct Entry {
-        let path: String
-        let stamp: Stamp
-        let png: IndicatorPNG?
-    }
-
-    private let byteLimit: Int
-    private let countLimit: Int
-    private var entries: [Entry] = []
-    private var bytes = 0
-
-    init(byteLimit: Int = 32 * 1024 * 1024, countLimit: Int = 12) {
-        self.byteLimit = byteLimit
-        self.countLimit = countLimit
-    }
-
-    func image(at path: String) -> CGImage? {
-        let stamp = Stamp(path)
-        if let index = entries.lastIndex(where: { $0.path == path }) {
-            let old = entries.remove(at: index)
-            if old.stamp == stamp {
-                entries.append(old)
-                return old.png?.image
-            }
-            bytes -= old.png?.byteCount ?? 0
-        }
-        guard let stamp, let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
-        let png = try? IndicatorPNG(data: data)
-        let cost = png?.byteCount ?? 0
-        if cost <= byteLimit, countLimit > 0 {
-            while entries.count >= countLimit || bytes + cost > byteLimit {
-                bytes -= entries.removeFirst().png?.byteCount ?? 0
-            }
-            entries.append(Entry(path: path, stamp: stamp, png: png))
-            bytes += cost
-        }
-        return png?.image
-    }
-}
-
 final class HaloView: NSView {
     fileprivate struct SizeMetrics {
         let visualSize: CGSize
@@ -86,7 +19,6 @@ final class HaloView: NSView {
         static let ringPadding: CGFloat = 4
         static let dotPadding: CGFloat = 4
         static let imagePadding: CGFloat = 1
-        static let dragHitInset: CGFloat = -8
     }
 
     private let outerGlowLayer = CAShapeLayer()
@@ -101,11 +33,6 @@ final class HaloView: NSView {
     private var currentSize: CGFloat = 18
     private var currentMetrics = SizeMetrics(visualSize: .zero, preferredSize: .zero, padding: 0)
     private var lastRendering: Rendering?
-    private var dragAnchorOffset = CGPoint.zero
-
-    var isInteractive = false
-    var onDragChanged: ((CGPoint) -> Void)?
-    var onDragEnded: ((CGPoint) -> Void)?
 
     var preferredSize: CGSize {
         currentMetrics.preferredSize
@@ -132,55 +59,7 @@ final class HaloView: NSView {
         layoutIndicatorLayers()
     }
 
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        guard isInteractive, !isHidden else { return nil }
-        let interactiveBounds = bounds.insetBy(dx: Constants.dragHitInset, dy: Constants.dragHitInset)
-        return interactiveBounds.contains(point) ? self : nil
-    }
-
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
-        true
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        guard
-            isInteractive,
-            let superview
-        else {
-            return
-        }
-
-        let location = superview.convert(event.locationInWindow, from: nil)
-        dragAnchorOffset = CGPoint(
-            x: location.x - frame.midX,
-            y: location.y - frame.midY
-        )
-        onDragChanged?(centerPoint(from: location))
-    }
-
-    override func mouseDragged(with event: NSEvent) {
-        guard
-            isInteractive,
-            let superview
-        else {
-            return
-        }
-
-        let location = superview.convert(event.locationInWindow, from: nil)
-        onDragChanged?(centerPoint(from: location))
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        guard
-            isInteractive,
-            let superview
-        else {
-            return
-        }
-
-        let location = superview.convert(event.locationInWindow, from: nil)
-        onDragEnded?(centerPoint(from: location))
-    }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     func apply(settings: ResolvedIndicatorSettings) {
         apply(Rendering(settings))
@@ -374,13 +253,6 @@ final class HaloView: NSView {
             layer.shadowRadius = 0
             layer.lineWidth = 0
         }
-    }
-
-    private func centerPoint(from pointerLocation: CGPoint) -> CGPoint {
-        CGPoint(
-            x: pointerLocation.x - dragAnchorOffset.x,
-            y: pointerLocation.y - dragAnchorOffset.y
-        )
     }
 
     private static func sizeMetrics(for renderMode: RenderMode, baseSize: CGFloat) -> SizeMetrics {

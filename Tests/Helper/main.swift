@@ -5,6 +5,7 @@ import Darwin
 // connected. The only socket it can address lives in the temporary test root.
 func sender() {
     var fd: Int32 = -1
+    var preparedAt: TimeInterval = 0
     while let action = readLine() {
         switch action {
         case "open":
@@ -12,6 +13,16 @@ func sender() {
             guard fd >= 0, CaretTransport.withAddress({ Darwin.connect(fd, $0, $1) }) == 0,
                   CaretTransport.verifyPeer(fd, identifiers: CaretTransport.hostIdentifiers) else { exit(2) }
             let sample = CaretTransport.Sample(bundleID: "example.editor", rect: [42, 30, 0, 18])
+            var data = try! JSONEncoder().encode(sample)
+            data.append(10)
+            _ = data.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, $0.count, 0) }
+        case "prepare":
+            preparedAt = ProcessInfo.processInfo.systemUptime
+        case "sample", "stale", "future", "flush":
+            var sample = CaretTransport.Sample(bundleID: "example.editor", rect: [43, 30, 1, 18])
+            if action == "stale" { sample.sampledAtUptime -= 2 }
+            if action == "future" { sample.sampledAtUptime += 2 }
+            if action == "flush" { sample.sampledAtUptime = preparedAt }
             var data = try! JSONEncoder().encode(sample)
             data.append(10)
             _ = data.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, $0.count, 0) }
@@ -68,6 +79,15 @@ Fixture.trusted = false
 bridge.start()
 check(bridge.state == .inactive && Fixture.launchCount == 0, "started without trust")
 Fixture.trusted = true
+let files = FileManager.default
+let older = Fixture.root.appendingPathComponent("older.app")
+try! files.moveItem(at: Fixture.installed, to: older)
+try! files.createSymbolicLink(at: Fixture.installed, withDestinationURL: Fixture.embedded.appendingPathComponent("InputDolmengCaretHelper.app"))
+bridge.start()
+check(bridge.state == .needsInstallation && Fixture.launchCount == 0, "launched a symlinked installation")
+bridge.stop()
+try! files.removeItem(at: Fixture.installed)
+try! files.copyItem(at: older, to: Fixture.installed)
 bridge.start()
 check(bridge.state == .needsInstallation && installedName() == "service", "changed helper was not detected")
 
@@ -75,6 +95,18 @@ Fixture.failRegister = true
 bridge.installAndStart()
 check(failure != nil && installedName() == "service", "registration failure must restore old helper")
 check(Fixture.registerCount == 2 && stagingCount() == 0, "old helper not registered or staging left behind")
+let previous = NSRunningApplication()
+Fixture.active = previous
+Fixture.failRegister = true
+bridge.installAndStart()
+eventually("failed update did not restart the previously running installation") {
+    failure != nil && previous.isTerminated && Fixture.active !== previous && Fixture.active?.isTerminated == false
+}
+let restarted = Fixture.active!
+bridge.stop()
+check(installedName() == "service" && !restarted.isTerminated, "did not preserve ownership of restored installation")
+restarted.send("exit")
+eventually("restored fixture did not exit") { restarted.isTerminated }
 Fixture.failLaunch = true
 bridge.installAndStart()
 eventually("launch failure must restore old helper") { failure != nil && installedName() == "service" }
@@ -110,6 +142,34 @@ eventually("fixture sender did not exit") { untrusted.isTerminated }
 let active = Fixture.active!
 active.send("open")
 eventually("signed peer did not deliver") { bridge.state == .connected && lastRect?.minX == 42 }
+active.send("stale")
+active.send("future")
+spin(0.12)
+check(lastRect?.minX == 42, "accepted an expired or future point")
+active.send("prepare")
+let power = NSWorkspace.shared.notificationCenter
+power.post(name: NSWorkspace.willSleepNotification, object: nil)
+active.send("sample")
+spin(0.15)
+check(lastRect == nil, "retained or accepted a point during sleep")
+power.post(name: NSWorkspace.didWakeNotification, object: nil)
+active.send("flush")
+spin(0.12)
+check(lastRect == nil, "accepted a buffered pre-wake point")
+active.send("sample")
+eventually("post-wake sample did not arrive") { lastRect?.minX == 43 }
+active.send("prepare")
+Fixture.secure = true
+active.send("sample")
+eventually("secure input did not suppress a queued point") { lastRect == nil }
+Fixture.secure = false
+active.send("flush")
+spin(0.12)
+check(lastRect == nil, "accepted a buffered pre-secure-input point")
+active.send("sample")
+eventually("sample after secure input failed") { lastRect?.minX == 43 }
+check(!active.isTerminated && Fixture.launchCount == baseline, "healthy palette restarted on wake")
+print("PASS sleep, buffered frames, expired/future samples and secure input")
 active.send("close")
 eventually("field deactivation did not clear the point") { bridge.state == .waiting && lastRect == nil }
 spin(0.42)
@@ -175,6 +235,13 @@ bridge.start()
 bridge.stop()
 spin(0.75)
 check(bridge.state == .inactive && Fixture.active?.isTerminated == true, "late launch leaked a helper")
+bridge.start()
+spin(0.04)
+bridge.stop()
+bridge.start()
+eventually("rapid restart failed to adopt pending launch") { bridge.state == .waiting }
+stopAndWait()
+check(Fixture.active?.isTerminated == true, "rapid restart lost ownership of the helper")
 Fixture.launchDelay = 0
 bridge.start()
 eventually("next start failed") { bridge.state == .waiting }
@@ -185,6 +252,35 @@ bridge.stop()
 spin(0.5)
 check(Fixture.launchCount == count && bridge.state == .inactive, "restart timer survived a stop")
 bridge.start()
+eventually("pre-sleep setup") { bridge.state == .waiting }
+let beforeSleep = Fixture.launchCount
+Fixture.active!.send("exit")
+eventually("no retry after exit") { bridge.state == .inactive }
+power.post(name: NSWorkspace.willSleepNotification, object: nil)
+spin(0.52)
+check(Fixture.launchCount == beforeSleep, "retry fired while asleep")
+power.post(name: NSWorkspace.didWakeNotification, object: nil)
+eventually("retry did not resume after wake") { bridge.state == .waiting && Fixture.launchCount == beforeSleep + 1 }
+stopAndWait()
+
+for connected in [false, true] {
+    bridge.start()
+    eventually("permission test activation") { bridge.state == .waiting }
+    let app = Fixture.active!
+    if connected {
+        app.send("open")
+        eventually("active permission test setup") { lastRect != nil }
+    }
+    Fixture.trusted = false
+    app.send(connected ? "sample" : "open")
+    eventually("accepted points after losing trust") {
+        app.isTerminated && lastRect == nil && !FileManager.default.fileExists(atPath: CaretTransport.socketURL.path)
+    }
+    Fixture.trusted = true
+    stopAndWait()
+}
+print("PASS pending launch ownership, paused retry and trust loss at accept/read")
+bridge.start()
 eventually("permission test setup") { bridge.state == .waiting }
 let beforeRevocation = Fixture.launchCount
 Fixture.active!.send("exit")
@@ -193,3 +289,28 @@ spin(0.65)
 check(Fixture.launchCount == beforeRevocation && bridge.state == .inactive, "restarted after losing trust")
 check(!FileManager.default.fileExists(atPath: CaretTransport.socketURL.path), "permission loss left a listener")
 print("PASS cleanup failure, retry, preexisting ownership, late callbacks and timer cancellation")
+
+// Put a different directory in place of the old backup during activation,
+// then a regular file in place of the bound socket before shutdown.
+Fixture.trusted = true
+Fixture.launchDelay = 0.1
+try! files.moveItem(at: Fixture.installed, to: Fixture.root.appendingPathComponent("newer.app"))
+try! files.moveItem(at: older, to: Fixture.installed)
+bridge.installAndStart()
+let staging = try! files.contentsOfDirectory(at: Fixture.directory, includingPropertiesForKeys: nil)
+    .first { $0.lastPathComponent.hasPrefix(".InputDolmeng-") }!
+let backup = staging.appendingPathComponent("InputDolmengCaretHelper.app")
+try! files.moveItem(at: backup, to: older)
+try! files.createDirectory(at: backup, withIntermediateDirectories: false)
+let marker = backup.appendingPathComponent("unrelated")
+let sentinel = Data("unchanged".utf8)
+try! sentinel.write(to: marker)
+eventually("replacement did not finish activating") { bridge.state == .waiting }
+check((try? Data(contentsOf: marker)) == sentinel, "commit deleted an external replacement")
+let address = CaretTransport.socketURL
+try! files.moveItem(at: address, to: address.appendingPathExtension("moved"))
+try! sentinel.write(to: address)
+bridge.stop()
+eventually("last fixture did not quit") { Fixture.active?.isTerminated == true }
+check((try? Data(contentsOf: address)) == sentinel, "shutdown deleted an unrelated file")
+print("PASS symlink rejection, previous process recovery and preservation of changed backup and socket")

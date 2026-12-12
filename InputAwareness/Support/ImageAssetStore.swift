@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -10,6 +11,101 @@ struct UploadedPNGAsset: Equatable {
 
     var url: URL {
         URL(fileURLWithPath: path)
+    }
+
+    var recipeURL: URL { url.appendingPathExtension("json") }
+    var isBadge: Bool { url.lastPathComponent.hasPrefix("editable-badge-") }
+}
+
+// A distinct filename prefix prevents missing metadata from making a new
+// badge look like a legacy file whose text can be recovered from its name.
+private struct LinkedBadgeRecipe: Codable {
+    static let prefix = "editable-badge-v2-"
+    let badge: GeneratedIndicatorBadgeSettings
+    let pngByteCount: Int
+    let sha256: Data
+
+    init(badge: GeneratedIndicatorBadgeSettings, png: Data) throws {
+        self.badge = badge
+        pngByteCount = png.count
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        var hash = SHA256()
+        hash.update(data: png)
+        hash.update(data: try encoder.encode(badge))
+        sha256 = Data(hash.finalize())
+    }
+}
+
+// The editor retains only the last result for its current selection. Changes
+// to either file invalidate it, even if a replacement keeps the original mtime.
+struct BadgeRecipeSnapshot {
+    fileprivate typealias Stamp = IndicatorImageCache.Stamp
+    let path: String
+    let badge: GeneratedIndicatorBadgeSettings?
+    private let pngStamp: Stamp?
+    private let recipeStamp: Stamp?
+
+    var isCurrent: Bool {
+        pngStamp == Stamp(path) && recipeStamp == Stamp(path + ".json")
+    }
+
+    fileprivate init(path: String, badge: GeneratedIndicatorBadgeSettings, pngStamp: Stamp, recipeStamp: Stamp) {
+        self.path = path
+        self.badge = badge
+        self.pngStamp = pngStamp
+        self.recipeStamp = recipeStamp
+    }
+
+    init?(asset: UploadedPNGAsset, fallback: GeneratedIndicatorBadgeSettings?) {
+        guard asset.isBadge else { return nil }
+        path = asset.path
+        pngStamp = Stamp(asset.path)
+        recipeStamp = Stamp(asset.recipeURL.path)
+        let json = Self.read(asset.recipeURL, matching: recipeStamp)
+        if asset.url.lastPathComponent.hasPrefix(LinkedBadgeRecipe.prefix) {
+            if let json, let linked = try? JSONDecoder().decode(LinkedBadgeRecipe.self, from: json),
+               let pngStamp, pngStamp.size == linked.pngByteCount,
+               let png = Self.read(asset.url, matching: pngStamp),
+               let verified = try? LinkedBadgeRecipe(badge: linked.badge, png: png),
+               linked.sha256 == verified.sha256 {
+                badge = linked.badge
+            } else {
+                badge = nil
+            }
+            return
+        }
+
+        // Older apps wrote the settings directly, or just a text slug. Only
+        // reuse the saved colors when that slug still identifies this badge.
+        let parts = asset.url.deletingPathExtension().lastPathComponent.split(separator: "-", maxSplits: 4)
+        guard parts.count == 5, InputSourceState(rawValue: String(parts[2])) != nil,
+              Int(parts[3]) != nil else { return nil }
+        if let json, let legacy = try? JSONDecoder().decode(GeneratedIndicatorBadgeSettings.self, from: json),
+           !legacy.text.isEmpty {
+            badge = legacy
+            return
+        }
+        let text = String(parts[4])
+        if let fallback {
+            let slug = fallback.text.replacingOccurrences(of: "/", with: "-")
+            if text == slug || (text.hasPrefix(slug + "-") && Int(text.dropFirst(slug.count + 1)) != nil) {
+                badge = fallback
+                return
+            }
+        }
+        badge = GeneratedIndicatorBadgeSettings(text: text)
+    }
+
+    // A generated badge is 71 x 58. Never read a large external replacement
+    // just to decide whether its editing information is still usable.
+    private static func read(_ url: URL, matching stamp: Stamp?) -> Data? {
+        guard let stamp, stamp.size > 0, stamp.size <= 256 * 1024,
+              let file = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? file.close() }
+        guard Stamp(descriptor: file.fileDescriptor) == stamp,
+              let data = try? file.read(upToCount: Int(stamp.size)), data.count == stamp.size else { return nil }
+        return data
     }
 }
 
@@ -110,6 +206,110 @@ struct IndicatorPNG {
     }
 }
 
+/// Shared by background imports and the main-thread views. The lock only
+/// protects the bounded recency list. No file read or decode runs under it.
+final class IndicatorImageCache {
+    static let shared = IndicatorImageCache()
+
+    fileprivate struct Stamp: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let modifiedSeconds: time_t
+        let modifiedNanoseconds: Int
+        let changedSeconds: time_t
+        let changedNanoseconds: Int
+
+        init?(_ path: String) {
+            var info = stat()
+            guard stat(path, &info) == 0 else { return nil }
+            self.init(info)
+        }
+
+        init?(descriptor: Int32) {
+            var info = stat()
+            guard fstat(descriptor, &info) == 0 else { return nil }
+            self.init(info)
+        }
+
+        private init?(_ info: stat) {
+            guard info.st_mode & S_IFMT == S_IFREG else { return nil }
+            device = info.st_dev
+            inode = info.st_ino
+            size = info.st_size
+            modifiedSeconds = info.st_mtimespec.tv_sec
+            modifiedNanoseconds = info.st_mtimespec.tv_nsec
+            changedSeconds = info.st_ctimespec.tv_sec
+            changedNanoseconds = info.st_ctimespec.tv_nsec
+        }
+
+        // A rename may update ctime. It must not change the file's contents.
+        func hasSamePayload(as other: Stamp) -> Bool {
+            device == other.device && inode == other.inode && size == other.size &&
+                modifiedSeconds == other.modifiedSeconds && modifiedNanoseconds == other.modifiedNanoseconds
+        }
+    }
+
+    private struct Entry {
+        let path: String
+        let stamp: Stamp
+        let png: IndicatorPNG?
+    }
+
+    private let lock = NSLock()
+    private let byteLimit: Int
+    private let countLimit: Int
+    private var entries: [Entry] = []
+    private var bytes = 0
+
+    init(byteLimit: Int = 32 * 1024 * 1024, countLimit: Int = 12) {
+        self.byteLimit = byteLimit
+        self.countLimit = countLimit
+    }
+
+    private func lookup(_ path: String, stamp: Stamp?) -> Entry? {
+        lock.withLock {
+            guard let index = entries.lastIndex(where: { $0.path == path }) else { return nil }
+            let old = entries.remove(at: index)
+            guard old.stamp == stamp else {
+                bytes -= old.png?.byteCount ?? 0
+                return nil
+            }
+            entries.append(old)
+            return old
+        }
+    }
+
+    func cachedImage(at path: String) -> CGImage? {
+        lookup(path, stamp: Stamp(path))?.png?.image
+    }
+
+    func image(at path: String) -> CGImage? {
+        let stamp = Stamp(path)
+        if let entry = lookup(path, stamp: stamp) { return entry.png?.image }
+        guard let stamp, let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
+        let png = try? IndicatorPNG(data: data)
+        guard Stamp(path) == stamp else { return nil }
+        remember(png, at: path, stamp: stamp)
+        return png?.image
+    }
+
+    fileprivate func remember(_ png: IndicatorPNG?, at path: String, stamp: Stamp) {
+        let cost = png?.byteCount ?? 0
+        guard cost <= byteLimit, countLimit > 0 else { return }
+        lock.withLock {
+            if let index = entries.lastIndex(where: { $0.path == path }) {
+                bytes -= entries.remove(at: index).png?.byteCount ?? 0
+            }
+            while entries.count >= countLimit || bytes + cost > byteLimit {
+                bytes -= entries.removeFirst().png?.byteCount ?? 0
+            }
+            entries.append(Entry(path: path, stamp: stamp, png: png))
+            bytes += cost
+        }
+    }
+}
+
 final class ImageAssetStore {
     private enum BadgeTemplate {
         static let pixelWidth = 71
@@ -175,26 +375,22 @@ final class ImageAssetStore {
             throw ImageAssetStoreError.unsupportedType
         }
 
-        let standardizedSource = sourceURL.standardizedFileURL
-        guard let data = try? Data(contentsOf: standardizedSource) else { throw ImageAssetStoreError.importFailed }
-        _ = try IndicatorPNG(data: data)
-        if standardizedSource.deletingLastPathComponent().path == assetDirectoryURL.standardizedFileURL.path {
-            return UploadedPNGAsset(
-                displayName: standardizedSource.deletingPathExtension().lastPathComponent,
-                path: assetDirectoryURL.appendingPathComponent(standardizedSource.lastPathComponent).path
-            )
+        let source = sourceURL.standardizedFileURL
+        let inLibrary = source.deletingLastPathComponent().path == assetDirectoryURL.standardizedFileURL.path
+        let local = assetDirectoryURL.appendingPathComponent(source.lastPathComponent)
+        if inLibrary, IndicatorImageCache.shared.cachedImage(at: local.path) != nil { return asset(at: local) }
+
+        guard let stamp = IndicatorImageCache.Stamp(source.path), let data = try? Data(contentsOf: source) else {
+            throw ImageAssetStoreError.importFailed
         }
-
-        let destinationURL = uniqueDestinationURL(
-            baseName: sanitizedBaseName(sourceURL.deletingPathExtension().lastPathComponent)
-        )
-
+        let decoded = try IndicatorPNG(data: data)
+        guard IndicatorImageCache.Stamp(source.path) == stamp else { throw ImageAssetStoreError.importFailed }
+        if inLibrary {
+            IndicatorImageCache.shared.remember(decoded, at: local.path, stamp: stamp)
+            return asset(at: local)
+        }
         do {
-            try data.write(to: destinationURL, options: .withoutOverwriting)
-            return UploadedPNGAsset(
-                displayName: destinationURL.deletingPathExtension().lastPathComponent,
-                path: destinationURL.path
-            )
+            return try publish(data, decoded: decoded, name: sourceURL.deletingPathExtension().lastPathComponent).asset
         } catch {
             throw ImageAssetStoreError.importFailed
         }
@@ -205,26 +401,26 @@ final class ImageAssetStore {
     }
 
     func generateBadgePNG(_ badge: GeneratedIndicatorBadgeSettings, source: InputSourceState) throws -> UploadedPNGAsset {
+        try generateBadgeWithRecipe(badge, source: source).asset
+    }
+
+    func generateBadgeWithRecipe(
+        _ badge: GeneratedIndicatorBadgeSettings, source: InputSourceState
+    ) throws -> (asset: UploadedPNGAsset, recipe: BadgeRecipeSnapshot?) {
         ensureAssetDirectory()
 
         let normalizedBadge = badge.normalized(for: source)
         guard let data = Self.pngData(for: normalizedBadge) else {
             throw ImageAssetStoreError.badgeRenderFailed
         }
-        _ = try IndicatorPNG(data: data)
+        let decoded = try IndicatorPNG(data: data)
 
         let textSlug = sanitizedBaseName(normalizedBadge.text)
         let timestamp = Int(Date().timeIntervalSince1970)
-        let destinationURL = uniqueDestinationURL(
-            baseName: "editable-badge-\(source.storageKey)-\(timestamp)-\(textSlug)"
-        )
-
         do {
-            try data.write(to: destinationURL, options: [.atomic])
-            return UploadedPNGAsset(
-                displayName: destinationURL.deletingPathExtension().lastPathComponent,
-                path: destinationURL.path
-            )
+            let recipe = try LinkedBadgeRecipe(badge: normalizedBadge, png: data)
+            let name = "\(LinkedBadgeRecipe.prefix)\(source.storageKey)-\(timestamp)-\(textSlug)"
+            return try publish(data, decoded: decoded, name: name, recipe: recipe)
         } catch {
             throw ImageAssetStoreError.badgeWriteFailed
         }
@@ -246,18 +442,64 @@ final class ImageAssetStore {
         try? fileManager.createDirectory(at: assetDirectoryURL, withIntermediateDirectories: true)
     }
 
-    private func uniqueDestinationURL(baseName: String) -> URL {
-        var candidate = assetDirectoryURL.appendingPathComponent(baseName).appendingPathExtension("png")
-        var suffix = 2
+    private func asset(at url: URL) -> UploadedPNGAsset {
+        UploadedPNGAsset(displayName: url.deletingPathExtension().lastPathComponent, path: url.path)
+    }
 
-        while fileManager.fileExists(atPath: candidate.path) {
-            candidate = assetDirectoryURL
-                .appendingPathComponent("\(baseName)-\(suffix)")
-                .appendingPathExtension("png")
-            suffix += 1
+    private func publish(
+        _ data: Data, decoded: IndicatorPNG, name: String, recipe: LinkedBadgeRecipe? = nil
+    ) throws -> (asset: UploadedPNGAsset, recipe: BadgeRecipeSnapshot?) {
+        // Publish only a complete file, without overwriting concurrent imports
+        // or reusing a deleted badge's orphaned editing recipe.
+        let staging = assetDirectoryURL.appendingPathComponent(".\(UUID().uuidString).tmp")
+        try data.write(to: staging, options: .withoutOverwriting)
+        var published = false
+        defer { if !published { try? fileManager.removeItem(at: staging) } }
+        let stagedRecipe = staging.appendingPathExtension("json")
+        if let recipe {
+            try JSONEncoder().encode(recipe).write(to: stagedRecipe, options: .withoutOverwriting)
         }
-
-        return candidate
+        var recipePending = recipe != nil
+        defer { if recipePending { try? fileManager.removeItem(at: stagedRecipe) } }
+        let initialRecipe = recipePending ? IndicatorImageCache.Stamp(stagedRecipe.path) : nil
+        let handle = try FileHandle(forReadingFrom: staging)
+        defer { try? handle.close() }
+        let initial = IndicatorImageCache.Stamp(descriptor: handle.fileDescriptor)
+        let base = sanitizedBaseName(name)
+        var suffix = 1
+        while true {
+            let stem = suffix == 1 ? base : "\(base)-\(suffix)"
+            let destination = assetDirectoryURL.appendingPathComponent(stem).appendingPathExtension("png")
+            suffix += 1
+            let recipeURL = destination.appendingPathExtension("json")
+            if fileManager.fileExists(atPath: recipeURL.path) { continue }
+            if renamex_np(staging.path, destination.path, UInt32(RENAME_EXCL)) != 0 {
+                if errno == EEXIST { continue }
+                throw ImageAssetStoreError.importFailed
+            }
+            published = true
+            if recipePending {
+                guard renamex_np(stagedRecipe.path, recipeURL.path, UInt32(RENAME_EXCL)) == 0 else {
+                    throw ImageAssetStoreError.badgeWriteFailed
+                }
+                recipePending = false
+            }
+            // A concurrent replacement at the destination must never give our
+            // decoded pixels the replacement's file identity.
+            var savedRecipe: BadgeRecipeSnapshot?
+            if let initial, let stamp = IndicatorImageCache.Stamp(descriptor: handle.fileDescriptor),
+               stamp.hasSamePayload(as: initial),
+               stamp == IndicatorImageCache.Stamp(destination.path) {
+                IndicatorImageCache.shared.remember(decoded, at: destination.path, stamp: stamp)
+                // The editor can reuse its draft only while both just-published files are unchanged.
+                if let recipe, let initialRecipe, let finalRecipe = IndicatorImageCache.Stamp(recipeURL.path),
+                   finalRecipe.hasSamePayload(as: initialRecipe) {
+                    savedRecipe = BadgeRecipeSnapshot(path: destination.path, badge: recipe.badge,
+                                                      pngStamp: stamp, recipeStamp: finalRecipe)
+                }
+            }
+            return (asset(at: destination), savedRecipe)
+        }
     }
 
     private func sanitizedBaseName(_ raw: String) -> String {

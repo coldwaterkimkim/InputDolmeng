@@ -13,18 +13,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return nil
     }()
     private let statusOnlyMode = ProcessInfo.processInfo.environment["INPUT_AWARENESS_STATUS_ONLY"] == "1"
-    private let inputSourceMonitor = InputSourceMonitor()
-    private let settingsStore = SettingsStore.shared
+    private let inputSourceMonitor: InputSourceMonitor
+    private let settingsStore: SettingsStore
     private lazy var userActivityMonitor = UserActivityMonitor()
     private lazy var overlayCoordinator = OverlayCoordinator()
     private lazy var caretMonitor = CaretMonitor()
     private let caretHelper = CaretHelperBridge()
-    private let statusItemController = StatusItemController()
+    private let statusItemController: StatusItemController
     private let alwaysShowHotKeyMonitor = GlobalHotKeyMonitor()
     private var controlPanelController: ControlPanelController?
     private var displayIndicatorLayoutWindowController: DisplayIndicatorLayoutWindowController?
     private var dockIndicatorIdleTimer: Timer?
     private var caretIsVisible = false
+    private enum Phase { case launching, running, sleeping, terminating }
+    private var phase = Phase.launching
+
+    init(settingsStore: SettingsStore = .shared, inputSourceMonitor: InputSourceMonitor = InputSourceMonitor()) {
+        self.settingsStore = settingsStore
+        self.inputSourceMonitor = inputSourceMonitor
+        self.statusItemController = StatusItemController(settingsStore: settingsStore)
+        super.init()
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -50,7 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settingsStore.onChange = { [weak self] settings in
             guard let self else { return }
             self.statusItemController.setVisible(settings.global.showsMenuBarIcon)
-            guard !self.statusOnlyMode else { return }
+            guard !self.statusOnlyMode, self.phase == .running else { return }
             if settings.global.placementMode == .followCaret {
                 self.displayIndicatorLayoutWindowController?.close()
             }
@@ -72,6 +81,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.displayIndicatorLayoutWindowController?.inputSourceDidChange()
         }
 
+        caretMonitor.onAccessibilityTrustChange = { [weak self] _ in
+            // The user can grant or revoke access while another app stays in front.
+            // Recheck on the main thread before starting the optional palette.
+            self?.refreshMonitoring()
+            self?.controlPanelController?.refreshAccessibilityStatus()
+        }
         caretMonitor.onCaretChange = { [weak self] rect in
             guard let self else { return }
             let entering = !self.caretIsVisible && rect != nil
@@ -101,16 +116,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         userActivityMonitor.onActivity = { [weak self] in
             self?.handleUserActivity()
         }
-        overlayCoordinator.onDisplayIndicatorOriginChange = { [weak self] indicatorID, origin, screenSize in
-            self?.settingsStore.updateGlobal { global in
-                guard let index = global.displayIndicators.firstIndex(where: { $0.id == indicatorID }) else { return }
-                global.displayIndicators[index].originX = origin.x
-                global.displayIndicators[index].originY = origin.y
-                global.displayIndicators[index].referenceScreenWidth = Double(screenSize.width)
-                global.displayIndicators[index].referenceScreenHeight = Double(screenSize.height)
-                global.displayIndicators[index].edgeAnchor = nil
-            }
-        }
         overlayCoordinator.onDisplayIndicatorReferenceScreenSizeInferred = { [weak self] screenSize in
             self?.settingsStore.updateGlobal { global in
                 for index in global.displayIndicators.indices where global.displayIndicators[index].referenceScreenSize == nil {
@@ -122,8 +127,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         statusItemController.update(snapshot: inputSourceMonitor.currentSnapshot)
 
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspace.addObserver(self, selector: #selector(prepareForSleep), name: NSWorkspace.willSleepNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(resumeAfterWake), name: NSWorkspace.didWakeNotification, object: nil)
         DispatchQueue.main.async { [weak self] in
-            self?.startRuntime()
+            guard let self, self.phase == .launching else { return }
+            self.startRuntime()
         }
     }
 
@@ -134,20 +143,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        settingsStore.flushPendingChanges()
+        phase = .terminating
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        settingsStore.onChange = nil
+        pauseRuntime()
         if !statusOnlyMode {
-            userActivityMonitor.stop()
             caretHelper.stop()
-            caretMonitor.stop()
-            dockIndicatorIdleTimer?.invalidate()
-            dockIndicatorIdleTimer = nil
             displayIndicatorLayoutWindowController?.close()
         }
         alwaysShowHotKeyMonitor.stop()
-        inputSourceMonitor.stop()
-        if !statusOnlyMode {
-            overlayCoordinator.stop()
-        }
     }
 
     private var shouldOpenSettingsOnLaunch: Bool {
@@ -158,7 +162,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func startRuntime() {
+        phase = .running
         if !statusOnlyMode {
+            configureAlwaysShowHotKey(settingsStore.settings.global)
             overlayCoordinator.apply(settings: settingsStore.settings)
             overlayCoordinator.start()
         }
@@ -167,12 +173,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         inputSourceMonitor.start()
     }
 
+    @objc private func prepareForSleep(_ notification: Notification) {
+        guard phase == .launching || phase == .running else { return }
+        phase = .sleeping
+        pauseRuntime()
+    }
+
+    private func pauseRuntime() {
+        settingsStore.flushPendingChanges()
+        inputSourceMonitor.stop()
+        guard !statusOnlyMode else { return }
+        userActivityMonitor.stop()
+        dockIndicatorIdleTimer?.invalidate()
+        dockIndicatorIdleTimer = nil
+        // The bridge suspends delivery itself. Keep the user's installed
+        // palette alive while retiring the pre-sleep editor and its coordinates.
+        caretMonitor.stop()
+        overlayCoordinator.stop()
+    }
+
+    @objc private func resumeAfterWake(_ notification: Notification) {
+        guard phase == .sleeping else { return }
+        controlPanelController?.refreshAccessibilityStatus()
+        startRuntime()
+    }
+
     private func makeControlPanelController() -> ControlPanelController {
         if let controlPanelController {
             return controlPanelController
         }
 
-        let controller = ControlPanelController()
+        let controller = ControlPanelController(settingsStore: settingsStore)
         controller.update(snapshot: inputSourceMonitor.currentSnapshot)
         controller.onRegisterShortcut = { [weak self] shortcut in
             guard let self, !self.statusOnlyMode,
@@ -229,7 +260,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         displayIndicatorLayoutWindowController?.close()
         let controller = DisplayIndicatorLayoutWindowController(
-            targetScreen: targetScreen,
+            targetScreenFrame: targetScreen.frame,
+            settingsStore: settingsStore,
             currentSnapshotProvider: { [weak self] in
                 self?.inputSourceMonitor.currentSnapshot ?? .unknown
             }
@@ -245,7 +277,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func refreshMonitoring() {
-        guard !statusOnlyMode else { return }
+        guard !statusOnlyMode, phase == .running else { return }
 
         let settings = settingsStore.settings
         let shouldDisplay = settings
@@ -341,6 +373,9 @@ final class GlobalHotKeyMonitor {
     private(set) var registeredShortcut: KeyboardShortcut?
     private(set) var lastRequested: KeyboardShortcut?
     var isAvailable: Bool { lastRequested == registeredShortcut }
+
+    // Carbon holds an unretained pointer to this monitor until removal.
+    deinit { stop() }
 
     @discardableResult
     func start(shortcut: KeyboardShortcut) -> Bool {

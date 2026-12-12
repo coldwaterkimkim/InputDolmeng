@@ -18,11 +18,15 @@ final class CaretHelperBridge {
     }
 
     private var lockFD: Int32 = -1
-    private var ownsSocket = false
+    private var boundSocket: FileIdentity?
     private var listener: DispatchSourceRead?
     private var client: DispatchSourceRead?
     private var pending = Data()
     private var lastBundleID: String?
+    private var sampleBoundary: TimeInterval = 0
+    private var powerObservers: [NSObjectProtocol] = []
+    private var sleeping = false
+    private var pausedRetryDelay: TimeInterval?
     private var registrationRetry: Timer?
     private var palette: TISInputSource?
     private var launchedHere: NSRunningApplication?
@@ -81,10 +85,7 @@ final class CaretHelperBridge {
             }
             try openListener()
             if install {
-                let previousCopies = try installer.runningCopiesRequiringUpdate()
-                for app in previousCopies where !app.isTerminated {
-                    guard app.terminate() else { throw installer.restartRequired }
-                }
+                let previousCopies = try installer.checkRunningCopies(quitForUpdate: true)
                 try installAfterExit(previousCopies, attemptsRemaining: 12)
             } else {
                 try registerAndSelect(register: findPalette() == nil)
@@ -146,23 +147,37 @@ final class CaretHelperBridge {
         retry { try $0.selectPalette(attemptsRemaining: attemptsRemaining - 1) }
     }
 
+    private var quietLaunch: NSWorkspace.OpenConfiguration {
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = false
+        config.addsToRecentItems = false
+        return config
+    }
+
     private func launchPalette(alreadySelected: Bool) {
         let url = installer.installed.standardizedFileURL
         let running = NSRunningApplication.runningApplications(withBundleIdentifier: CaretTransport.helperIdentifier)
             .contains { $0.bundleURL?.standardizedFileURL == url && !$0.isTerminated }
-        let config = NSWorkspace.OpenConfiguration()
-        config.activates = false
-        config.addsToRecentItems = false
         let generation = sessionGeneration
         retry(after: 8) { _ in
             throw bridgeError("The caret helper did not finish launching. Please retry.")
         }
-        NSWorkspace.shared.openApplication(at: url, configuration: config) { [weak self] app, error in
+        NSWorkspace.shared.openApplication(at: url, configuration: quietLaunch) { [weak self] app, error in
             DispatchQueue.main.async {
                 guard let self else { return }
                 let isInstalledCopy = app?.bundleURL?.standardizedFileURL == url
                 guard generation == self.sessionGeneration, self.listener != nil else {
-                    if !running, isInstalledCopy, self.listener == nil, let app, !app.isTerminated {
+                    if !running, isInstalledCopy, let app, !app.isTerminated {
+                        // A quick stop/start may already have adopted this exact
+                        // launch as a preexisting app before its first reply.
+                        if self.listener != nil {
+                            if self.launchedHere == nil,
+                               self.monitoredApp == nil || self.monitoredApp?.processIdentifier == app.processIdentifier {
+                                self.launchedHere = app
+                            }
+                            return
+                        }
+                        guard self.cleanupTimer == nil else { return }
                         self.launchedHere = app
                         if case let .failed(reason) = self.state { self.cleanUp(after: reason) }
                         else { self.cleanUp(after: nil) }
@@ -284,6 +299,39 @@ final class CaretHelperBridge {
             guard AXIsProcessTrusted() else { self.stop(); return }
             do { try action(self) } catch { self.fail(error) }
         }
+        if sleeping {
+            pausedRetryDelay = delay
+            registrationRetry?.fireDate = .distantFuture
+        }
+    }
+
+    private func observePowerChanges() {
+        let center = NSWorkspace.shared.notificationCenter
+        powerObservers = [
+            center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                guard let self, self.listener != nil, !self.sleeping else { return }
+                self.sleeping = true
+                self.clearGeometry()
+                if let timer = self.registrationRetry {
+                    self.pausedRetryDelay = max(0, timer.fireDate.timeIntervalSinceNow)
+                    timer.fireDate = .distantFuture
+                }
+            },
+            center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                guard let self, self.listener != nil else { return }
+                self.sleeping = false
+                guard AXIsProcessTrusted() else { self.stop(); return }
+                // Uptime excludes sleep. Even a sub-second-old buffered sample
+                // may refer to a different editor or display before sleep.
+                self.sampleBoundary = ProcessInfo.processInfo.systemUptime
+                self.clearGeometry()
+                if let delay = self.pausedRetryDelay {
+                    self.pausedRetryDelay = nil
+                    self.registrationRetry?.fireDate = Date(timeIntervalSinceNow: delay)
+                }
+                if let app = self.monitoredApp, app.isTerminated { self.paletteExited(app) }
+            }
+        ]
     }
 
     private func isSet(_ key: CFString, on source: TISInputSource) -> Bool {
@@ -325,18 +373,25 @@ final class CaretHelperBridge {
         defer { if !transferred { close(fd) } }
         try makeNonblocking(fd)
         guard CaretTransport.withAddress({ Darwin.bind(fd, $0, $1) }) == 0 else { throw posixError() }
-        ownsSocket = true
+        guard let socket = FileIdentity(CaretTransport.socketURL, type: S_IFSOCK),
+              socket.owner == geteuid() else {
+            throw bridgeError("The caret socket changed while starting.")
+        }
+        boundSocket = socket
         guard chmod(path, 0o600) == 0, listen(fd, 4) == 0 else { throw posixError() }
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
         source.setCancelHandler { close(fd) }
         source.setEventHandler { [weak self] in self?.acceptClient(from: fd) }
         listener = source
+        sampleBoundary = ProcessInfo.processInfo.systemUptime
+        observePowerChanges()
         transferred = true
         source.resume()
     }
 
     private func acceptClient(from server: Int32) {
         guard listener?.handle == UInt(server) else { return }
+        guard AXIsProcessTrusted() else { stop(); return }
         // Bound the work per main-loop turn, even if another same-user process connects repeatedly.
         for _ in 0..<4 {
             let fd = accept(server, nil, nil)
@@ -363,12 +418,22 @@ final class CaretHelperBridge {
         let n = read(fd, &bytes, bytes.count)
         if n == -1 && (errno == EINTR || errno == EAGAIN) { return }
         guard n > 0 else { disconnectClient(); return }
+        guard AXIsProcessTrusted() else { stop(); return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let suppressed = sleeping || IsSecureEventInputEnabled()
+        if suppressed {
+            sampleBoundary = now
+            clearGeometry()
+        }
         pending.append(contentsOf: bytes.prefix(n))
         while let newline = pending.firstIndex(of: 10) {
             let line = pending[..<newline]
             guard line.count <= 2048, let sample = try? JSONDecoder().decode(CaretTransport.Sample.self, from: line),
                   !sample.bundleID.isEmpty, sample.bundleID.utf8.count <= 255 else { disconnectClient(); return }
             pending.removeSubrange(...newline)
+            guard !suppressed, sample.sampledAtUptime >= sampleBoundary,
+                  sample.sampledAtUptime <= now, now - sample.sampledAtUptime <= 1 else { continue }
+            sampleBoundary = sample.sampledAtUptime
             if let values = sample.rect {
                 guard values.count == 4, values.allSatisfy(\.isFinite), values[2] >= 0, values[3] > 0 else {
                     disconnectClient(); return
@@ -391,9 +456,13 @@ final class CaretHelperBridge {
         client?.cancel()
         client = nil
         pending.removeAll()
+        clearGeometry()
+        if state == .connected { state = .waiting }
+    }
+
+    private func clearGeometry() {
         if let lastBundleID { onCaretChange?(lastBundleID, nil, ProcessInfo.processInfo.systemUptime) }
         lastBundleID = nil
-        if state == .connected { state = .waiting }
     }
 
     func stop() {
@@ -407,6 +476,10 @@ final class CaretHelperBridge {
 
     private func endSession(failure: String?) {
         sessionGeneration += 1
+        for observer in powerObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+        powerObservers.removeAll()
+        pausedRetryDelay = nil
+        sleeping = false
         registrationRetry?.invalidate()
         registrationRetry = nil
         exitSource?.cancel()
@@ -417,7 +490,10 @@ final class CaretHelperBridge {
         disconnectClient()
         listener?.cancel()
         listener = nil
-        if ownsSocket { unlink(CaretTransport.socketURL.path); ownsSocket = false }
+        if let boundSocket, FileIdentity(CaretTransport.socketURL, type: S_IFSOCK) == boundSocket {
+            unlink(CaretTransport.socketURL.path)
+        }
+        boundSocket = nil
         cleanUp(after: failure)
     }
 
@@ -486,6 +562,7 @@ final class CaretHelperBridge {
         }
         let action = afterCleanup
         afterCleanup = nil
+        let restored = installer.takeRestoredRunningCopy()
         if launchedHere == nil, let action, !selectedHere, !enabledHere, !installer.hasPendingUpdate {
             state = .inactive
             switch action {
@@ -496,6 +573,22 @@ final class CaretHelperBridge {
             return
         }
         state = detail.isEmpty ? .inactive : .failed(detail)
+        // An update can have stopped a user's already running copy. Only
+        // restart that exact verified installation after a failed update.
+        guard let restored, action == nil, !detail.isEmpty, launchedHere == nil,
+              AXIsProcessTrusted(), !NSRunningApplication.runningApplications(
+                withBundleIdentifier: CaretTransport.helperIdentifier
+              ).contains(where: { !$0.isTerminated }) else { return }
+        let generation = sessionGeneration
+        NSWorkspace.shared.openApplication(at: restored, configuration: quietLaunch) { [weak self] app, error in
+            DispatchQueue.main.async {
+                guard let self, self.sessionGeneration == generation,
+                      case .failed(let message) = self.state else { return }
+                if error != nil || app?.bundleURL?.standardizedFileURL != restored || app?.isTerminated != false {
+                    self.state = .failed(message + " The previous caret helper could not restart.")
+                }
+            }
+        }
     }
 }
 
@@ -505,6 +598,21 @@ private func bridgeError(_ description: String) -> NSError {
 
 private func posixError() -> NSError {
     NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+}
+
+// A path alone cannot identify what we bound or staged before an async operation.
+private struct FileIdentity: Equatable {
+    let device: dev_t
+    let inode: ino_t
+    let owner: uid_t
+
+    init?(_ url: URL, type: mode_t = S_IFDIR) {
+        var info = stat()
+        guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == type else { return nil }
+        device = info.st_dev
+        inode = info.st_ino
+        owner = info.st_uid
+    }
 }
 
 private final class CaretPaletteInstaller {
@@ -519,9 +627,10 @@ private final class CaretPaletteInstaller {
         bridgeError("The previous InputDolmeng Caret Helper is still running. Quit it and retry the update, or restart your Mac.")
     }
 
-    private struct Identity {
+    private struct Identity: Equatable {
         let hash: Data
         let team: String
+        let file: FileIdentity
     }
 
     private struct PendingUpdate {
@@ -531,6 +640,7 @@ private final class CaretPaletteInstaller {
     }
 
     private var pending: PendingUpdate?
+    private var interrupted: Identity?
     var hasPendingUpdate: Bool { pending != nil }
 
     private func helperRequirement() throws -> SecRequirement {
@@ -547,7 +657,8 @@ private final class CaretPaletteInstaller {
         var object: SecStaticCode?
         var raw: CFDictionary?
         let requirement = try helperRequirement()
-        guard SecStaticCodeCreateWithPath(url as CFURL, [], &object) == errSecSuccess, let object,
+        guard let file = FileIdentity(url),
+              SecStaticCodeCreateWithPath(url as CFURL, [], &object) == errSecSuccess, let object,
               SecStaticCodeCheckValidity(object, SecCSFlags(rawValue: kSecCSStrictValidate), requirement) == errSecSuccess,
               SecCodeCopySigningInformation(object, SecCSFlags(rawValue: kSecCSSigningInformation), &raw) == errSecSuccess,
               let info = raw as? [String: Any], info[kSecCodeInfoIdentifier as String] as? String == CaretTransport.helperIdentifier,
@@ -555,16 +666,18 @@ private final class CaretPaletteInstaller {
               let hash = info[kSecCodeInfoUnique as String] as? Data else {
             throw bridgeError("A signed InputDolmeng caret helper is required.")
         }
-        return Identity(hash: hash, team: team)
+        return Identity(hash: hash, team: team, file: file)
     }
 
     var isCurrent: Bool {
-        guard let expected = try? identity(at: embedded), let actual = try? identity(at: installed),
+        guard FileIdentity(directory)?.owner == geteuid(),
+              let expected = try? identity(at: embedded), let actual = try? identity(at: installed),
+              actual.file.owner == geteuid(),
               actual.team == expected.team, actual.hash == expected.hash else { return false }
         return true
     }
 
-    func runningCopiesRequiringUpdate() throws -> [NSRunningApplication] {
+    func checkRunningCopies(quitForUpdate: Bool) throws -> [NSRunningApplication] {
         guard fm.fileExists(atPath: installed.path) else { return [] }
         let expected = try identity(at: embedded)
         let previous = try identity(at: installed)
@@ -572,7 +685,8 @@ private final class CaretPaletteInstaller {
         // Validate the old installation *before* replacing it. Other similarly named helpers
         // and other copies of this bundle identifier belong to their own processes.
         let url = installed.standardizedFileURL
-        guard url.resolvingSymlinksInPath() == url, let executable = Bundle(url: url)?.executableURL else {
+        guard FileIdentity(directory)?.owner == geteuid(), previous.file.owner == geteuid(),
+              url.resolvingSymlinksInPath() == url, let executable = Bundle(url: url)?.executableURL else {
             throw bridgeError("The installed caret helper path could not be verified.")
         }
         let copies = NSRunningApplication.runningApplications(withBundleIdentifier: CaretTransport.helperIdentifier).filter {
@@ -589,15 +703,26 @@ private final class CaretPaletteInstaller {
                 throw restartRequired
             }
         }
+        if quitForUpdate {
+            for app in copies where !app.isTerminated {
+                guard FileIdentity(installed) == previous.file, app.terminate() else { throw restartRequired }
+                interrupted = previous
+            }
+        }
         return copies
+    }
+
+    func takeRestoredRunningCopy() -> URL? {
+        defer { interrupted = nil }
+        guard let interrupted, pending == nil, (try? identity(at: installed)) == interrupted else { return nil }
+        return installed.standardizedFileURL
     }
 
     func install() throws {
         guard pending == nil else { throw bridgeError("The previous caret helper update still needs recovery.") }
         let expected = try identity(at: embedded)
         try fm.createDirectory(at: directory, withIntermediateDirectories: true)
-        var dirInfo = stat()
-        guard lstat(directory.path, &dirInfo) == 0, (dirInfo.st_mode & S_IFMT) == S_IFDIR, dirInfo.st_uid == geteuid() else {
+        guard FileIdentity(directory)?.owner == geteuid() else {
             throw bridgeError("The user's Input Methods folder is not a local owned directory.")
         }
         var info = stat()
@@ -612,7 +737,7 @@ private final class CaretPaletteInstaller {
             if previous.hash == expected.hash { return }
             prior = previous
             // A service may have relaunched while the previous process was exiting.
-            guard try runningCopiesRequiringUpdate().isEmpty else { throw restartRequired }
+            guard try checkRunningCopies(quitForUpdate: false).isEmpty else { throw restartRequired }
         } else if errno != ENOENT {
             throw posixError()
         }
@@ -621,19 +746,23 @@ private final class CaretPaletteInstaller {
         defer { if pending == nil { try? fm.removeItem(at: staging) } }
         let copy = staging.appendingPathComponent(name)
         try fm.copyItem(at: embedded, to: copy)
-        guard try identity(at: copy).hash == expected.hash else { throw bridgeError("The staged caret helper's signature changed.") }
+        let staged = try identity(at: copy)
+        guard staged.hash == expected.hash else { throw bridgeError("The staged caret helper's signature changed.") }
         let flags = UInt32(exists ? RENAME_SWAP : RENAME_EXCL)
+        if let prior, FileIdentity(installed) != prior.file {
+            throw bridgeError("The installed caret helper changed during staging.")
+        }
         guard renamex_np(copy.path, installed.path, flags) == 0 else { throw posixError() }
-        if let prior { pending = PendingUpdate(staging: staging, old: prior, new: expected) }
+        if let prior { pending = PendingUpdate(staging: staging, old: prior, new: staged) }
     }
 
     func commitUpdate() throws {
-        guard let pending else { return }
-        guard try identity(at: installed).hash == pending.new.hash else {
+        guard let pending else { interrupted = nil; return }
+        guard try identity(at: installed) == pending.new else {
             throw bridgeError("The installed caret helper changed during activation.")
         }
-        self.pending = nil
-        try? fm.removeItem(at: pending.staging)
+        interrupted = nil
+        discardBackup(pending, matching: pending.old)
     }
 
     func rollbackUpdate() throws {
@@ -642,12 +771,20 @@ private final class CaretPaletteInstaller {
         // Never overwrite another process's replacement. Keep the verified
         // previous bundle available for recovery if the swap cannot be undone.
         guard installed.standardizedFileURL.resolvingSymlinksInPath() == installed.standardizedFileURL,
-              (try? identity(at: installed))?.hash == pending.new.hash,
-              (try? identity(at: previous))?.hash == pending.old.hash,
+              (try? identity(at: installed)) == pending.new,
+              (try? identity(at: previous)) == pending.old,
               renamex_np(previous.path, installed.path, UInt32(RENAME_SWAP)) == 0 else {
             throw bridgeError("Could not restore the previous caret helper. Its backup is in " + pending.staging.path + ".")
         }
-        self.pending = nil
-        try? fm.removeItem(at: pending.staging)
+        discardBackup(pending, matching: pending.new)
+    }
+
+    private func discardBackup(_ update: PendingUpdate, matching expected: Identity) {
+        pending = nil
+        let backup = update.staging.appendingPathComponent(name)
+        guard (try? identity(at: backup)) == expected else { return }
+        try? fm.removeItem(at: backup)
+        // Never recursively remove anything added to this directory by another process.
+        rmdir(update.staging.path)
     }
 }

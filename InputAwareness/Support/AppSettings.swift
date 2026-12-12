@@ -43,14 +43,17 @@ enum IndicatorSizePolicy {
     static let minimum: Double = 6
     static let sliderMaximum: Double = 360
 
-    static func normalized(_ requestedSize: Double, fallback: Double) -> Double {
-        let fallbackValue = fallback.isFinite && fallback > 0 ? fallback : minimum
-        guard requestedSize.isFinite else {
-            return max(fallbackValue, minimum)
-        }
+    // Sizes typed above the slider range are supported. The controls also
+    // display rounded points as an Int, which can overflow for finite Doubles.
+    static func isRepresentable(_ size: Double) -> Bool {
+        Int(exactly: size.rounded()) != nil
+    }
 
-        let rawSize = requestedSize > 0 ? requestedSize : fallbackValue
-        return max(rawSize, minimum)
+    static func normalized(_ requestedSize: Double, fallback: Double) -> Double {
+        if isRepresentable(requestedSize), requestedSize > 0 {
+            return max(requestedSize, minimum)
+        }
+        return isRepresentable(fallback) ? max(fallback, minimum) : minimum
     }
 }
 
@@ -205,17 +208,17 @@ struct GeneratedIndicatorBadgeSettings: Codable, Equatable {
     }
 
     init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let fields = try SettingsFields(decoder, CodingKeys.self)
         self.init(
-            text: try container.decodeIfPresent(String.self, forKey: .text) ?? "",
-            backgroundColor: try container.decodeIfPresent(IndicatorColor.self, forKey: .backgroundColor)
+            text: try fields.read(.text) ?? "",
+            backgroundColor: try fields.read(.backgroundColor)
                 ?? IndicatorColor(red: 1, green: 1, blue: 1, alpha: 1),
-            textColor: try container.decodeIfPresent(IndicatorColor.self, forKey: .textColor)
+            textColor: try fields.read(.textColor)
                 ?? IndicatorColor(red: 0, green: 0, blue: 0, alpha: 1),
-            strokeWidth: try container.decodeIfPresent(Double.self, forKey: .strokeWidth) ?? 4,
-            textWeight: try container.decodeIfPresent(Double.self, forKey: .textWeight) ?? 0,
-            cornerRadius: try container.decodeIfPresent(Double.self, forKey: .cornerRadius) ?? 6,
-            fontName: try container.decodeIfPresent(String.self, forKey: .fontName)
+            strokeWidth: try fields.read(.strokeWidth) ?? 4,
+            textWeight: try fields.read(.textWeight) ?? 0,
+            cornerRadius: try fields.read(.cornerRadius) ?? 6,
+            fontName: try fields.read(.fontName)
         )
     }
 
@@ -299,13 +302,13 @@ struct DisplayIndicatorPlacement: Codable, Equatable {
     var edgeAnchor: DisplayIndicatorEdgeAnchor?
 
     init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        id = try container.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
-        originX = try container.decode(Double.self, forKey: .originX)
-        originY = try container.decode(Double.self, forKey: .originY)
-        referenceScreenWidth = try container.decodeIfPresent(Double.self, forKey: .referenceScreenWidth)
-        referenceScreenHeight = try container.decodeIfPresent(Double.self, forKey: .referenceScreenHeight)
-        edgeAnchor = try container.decodeIfPresent(String.self, forKey: .edgeAnchor)
+        let fields = try SettingsFields(decoder, CodingKeys.self)
+        id = try fields.read(.id) ?? UUID().uuidString
+        originX = try fields.container.decode(Double.self, forKey: .originX)
+        originY = try fields.container.decode(Double.self, forKey: .originY)
+        referenceScreenWidth = try fields.read(.referenceScreenWidth)
+        referenceScreenHeight = try fields.read(.referenceScreenHeight)
+        edgeAnchor = try fields.read(.edgeAnchor, String.self)
             .flatMap(DisplayIndicatorEdgeAnchor.init(rawValue:))
     }
 
@@ -626,6 +629,60 @@ struct KeyboardShortcut: Codable, Equatable {
     }
 }
 
+// Track damage only while reading persisted settings. A missing optional key is
+// a normal upgrade from an earlier version, not a reason to back up a file.
+private final class SettingsRecovery {
+    static let key = CodingUserInfoKey(rawValue: "InputAwareness.settingsRecovery")!
+    var needed = false
+}
+
+private struct SettingsFields<Key: CodingKey> {
+    let container: KeyedDecodingContainer<Key>
+    private let recovery: SettingsRecovery?
+
+    init(_ decoder: Decoder, _ keys: Key.Type) throws {
+        container = try decoder.container(keyedBy: keys)
+        recovery = decoder.userInfo[SettingsRecovery.key] as? SettingsRecovery
+    }
+
+    func read<T: Decodable>(_ key: Key, _ type: T.Type = T.self, required: Bool = false,
+                            ifInvalid: T? = nil) throws -> T? {
+        do {
+            if required { return try container.decode(type, forKey: key) }
+            return try container.decodeIfPresent(type, forKey: key)
+        } catch {
+            guard let recovery else { throw error }
+            recovery.needed = true
+            return ifInvalid
+        }
+    }
+}
+
+// An invalid coordinate must not replace the other saved positions.
+private struct StoredPlacement: Decodable {
+    let placement: DisplayIndicatorPlacement?
+
+    init(from decoder: Decoder) throws {
+        do {
+            placement = try DisplayIndicatorPlacement(from: decoder)
+        } catch {
+            guard let recovery = decoder.userInfo[SettingsRecovery.key] as? SettingsRecovery else { throw error }
+            recovery.needed = true
+            placement = nil
+        }
+    }
+}
+
+extension SourceColorPalette {
+    init(from decoder: Decoder) throws {
+        let fields = try SettingsFields(decoder, CodingKeys.self)
+        let defaults = AppSettings.defaultGlobalSettings().colors
+        korean = try fields.read(.korean, required: true) ?? defaults.korean
+        english = try fields.read(.english, required: true) ?? defaults.english
+        unknown = try fields.read(.unknown, required: true) ?? defaults.unknown
+    }
+}
+
 struct GlobalIndicatorSettings: Codable, Equatable {
     var masterEnabled: Bool
     var showsMenuBarIcon: Bool
@@ -700,30 +757,28 @@ struct GlobalIndicatorSettings: Codable, Equatable {
     }
 
     init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        masterEnabled = try container.decode(Bool.self, forKey: .masterEnabled)
-        showsMenuBarIcon = try container.decodeIfPresent(Bool.self, forKey: .showsMenuBarIcon) ?? true
-        showsDockIndicator = try container.decodeIfPresent(Bool.self, forKey: .showsDockIndicator) ?? false
-        alwaysShowsDockIndicator = try container.decodeIfPresent(Bool.self, forKey: .alwaysShowsDockIndicator) ?? false
-        alwaysShowToggleShortcut = try container.decodeIfPresent(
-            KeyboardShortcut.self,
-            forKey: .alwaysShowToggleShortcut
-        ) ?? .defaultAlwaysShowToggle
-        dockIndicatorOriginX = try container.decodeIfPresent(Double.self, forKey: .dockIndicatorOriginX) ?? 0
-        dockIndicatorOriginY = try container.decodeIfPresent(Double.self, forKey: .dockIndicatorOriginY) ?? 0
-        dockIndicatorIdleSeconds = try container.decodeIfPresent(Double.self, forKey: .dockIndicatorIdleSeconds) ?? 5
+        let fields = try SettingsFields(decoder, CodingKeys.self)
+        let defaults = AppSettings.defaultGlobalSettings()
+        masterEnabled = try fields.read(.masterEnabled, required: true) ?? false
+        showsMenuBarIcon = try fields.read(.showsMenuBarIcon) ?? defaults.showsMenuBarIcon
+        showsDockIndicator = try fields.read(.showsDockIndicator) ?? defaults.showsDockIndicator
+        alwaysShowsDockIndicator = try fields.read(.alwaysShowsDockIndicator) ?? defaults.alwaysShowsDockIndicator
+        alwaysShowToggleShortcut = try fields.read(.alwaysShowToggleShortcut) ?? defaults.alwaysShowToggleShortcut
+        dockIndicatorOriginX = try fields.read(.dockIndicatorOriginX) ?? defaults.dockIndicatorOriginX
+        dockIndicatorOriginY = try fields.read(.dockIndicatorOriginY) ?? defaults.dockIndicatorOriginY
+        dockIndicatorIdleSeconds = try fields.read(.dockIndicatorIdleSeconds) ?? defaults.dockIndicatorIdleSeconds
         // The retired pointer mode and settings predating this field open in Fixed.
-        let savedPlacement = try container.decodeIfPresent(String.self, forKey: .placementMode)
+        let savedPlacement = try fields.read(.placementMode, String.self)
         placementMode = savedPlacement.flatMap(IndicatorPlacementMode.init(rawValue:)) ?? .fixed
-        displayIndicators = try container.decodeIfPresent([DisplayIndicatorPlacement].self, forKey: .displayIndicators)
+        displayIndicators = try fields.read(.displayIndicators, [StoredPlacement].self)?.compactMap(\.placement)
             ?? [DisplayIndicatorPlacement(originX: dockIndicatorOriginX, originY: dockIndicatorOriginY)]
-        style = try container.decodeIfPresent(String.self, forKey: .style)
+        style = try fields.read(.style, String.self)
             .flatMap(IndicatorStyle.init(rawValue:)) ?? .ring
-        customImagePath = try container.decodeIfPresent(String.self, forKey: .customImagePath)
-        size = try container.decode(Double.self, forKey: .size)
-        opacity = try container.decode(Double.self, forKey: .opacity)
-        colors = try container.decode(SourceColorPalette.self, forKey: .colors)
-        compatibilityMode = try container.decodeIfPresent(String.self, forKey: .compatibilityMode)
+        customImagePath = try fields.read(.customImagePath)
+        size = try fields.read(.size, required: true) ?? defaults.size
+        opacity = try fields.read(.opacity, required: true) ?? defaults.opacity
+        colors = try fields.read(.colors, required: true) ?? defaults.colors
+        compatibilityMode = try fields.read(.compatibilityMode, String.self)
             .flatMap(OverlayCompatibilityMode.init(rawValue:)) ?? .safe
     }
 }
@@ -739,22 +794,22 @@ struct SourceIndicatorOverride: Codable, Equatable {
     var color: IndicatorColor?
 
     init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let fields = try SettingsFields(decoder, CodingKeys.self)
         // Older versions kept dormant overrides. They must inherit the global
         // appearance when migrated to the independent per-language model.
-        if try container.decodeIfPresent(Bool.self, forKey: .isOverrideEnabled) == false {
+        if try fields.read(.isOverrideEnabled, ifInvalid: false) == false {
             self.init()
             return
         }
         self.init(
             isOverrideEnabled: true,
-            isEnabled: try container.decodeIfPresent(Bool.self, forKey: .isEnabled),
-            style: try container.decodeIfPresent(String.self, forKey: .style).flatMap(IndicatorStyle.init(rawValue:)),
-            customImagePath: try container.decodeIfPresent(String.self, forKey: .customImagePath),
-            generatedBadge: try container.decodeIfPresent(GeneratedIndicatorBadgeSettings.self, forKey: .generatedBadge),
-            size: try container.decodeIfPresent(Double.self, forKey: .size),
-            opacity: try container.decodeIfPresent(Double.self, forKey: .opacity),
-            color: try container.decodeIfPresent(IndicatorColor.self, forKey: .color)
+            isEnabled: try fields.read(.isEnabled, ifInvalid: false),
+            style: try fields.read(.style, String.self).flatMap(IndicatorStyle.init(rawValue:)),
+            customImagePath: try fields.read(.customImagePath),
+            generatedBadge: try fields.read(.generatedBadge),
+            size: try fields.read(.size),
+            opacity: try fields.read(.opacity),
+            color: try fields.read(.color)
         )
     }
 
@@ -818,6 +873,15 @@ struct PerSourceIndicatorOverrides: Codable, Equatable {
     }
 }
 
+extension PerSourceIndicatorOverrides {
+    init(from decoder: Decoder) throws {
+        let fields = try SettingsFields(decoder, CodingKeys.self)
+        korean = try fields.read(.korean, required: true) ?? .init()
+        english = try fields.read(.english, required: true) ?? .init()
+        unknown = try fields.read(.unknown, required: true) ?? .init()
+    }
+}
+
 struct ResolvedIndicatorSettings: Equatable {
     let source: InputSourceState
     let masterEnabled: Bool
@@ -849,6 +913,32 @@ struct ResolvedIndicatorSettings: Equatable {
             color: color,
             compatibilityMode: compatibilityMode
         )
+    }
+}
+
+extension AppSettings {
+    init(from decoder: Decoder) throws {
+        let fields = try SettingsFields(decoder, CodingKeys.self)
+        global = try fields.read(.global, required: true) ?? Self.defaultGlobalSettings()
+        perSource = try fields.read(.perSource, required: true) ?? .init()
+    }
+
+    static func readStored(_ data: Data) -> (settings: AppSettings, recovered: Bool) {
+        let decoder = JSONDecoder()
+        let recovery = SettingsRecovery()
+        decoder.userInfo[SettingsRecovery.key] = recovery
+        guard let settings = try? decoder.decode(Self.self, from: data) else {
+            return (makeDefaults(), true)
+        }
+        let normalized = settings.normalizedIndependentSources()
+        let damaged = !IndicatorSizePolicy.isRepresentable(settings.global.size)
+            || settings.global.opacity != normalized.global.opacity
+            || InputSourceState.allCases.contains { source in
+                let value = settings.perSource[source]
+                return !IndicatorSizePolicy.isRepresentable(value.size ?? normalized.global.size)
+                    || !(0...1).contains(value.opacity ?? normalized.global.opacity)
+            }
+        return (normalized, recovery.needed || damaged)
     }
 }
 
@@ -957,8 +1047,11 @@ struct AppSettings: Codable, Equatable {
             sourceSettings.style = sourceSettings.style ?? defaults.style
             sourceSettings.customImagePath = Self.normalizedImagePath(sourceSettings.customImagePath ?? defaults.customImagePath)
             sourceSettings.generatedBadge = sourceSettings.generatedBadge?.normalized(for: source)
-            sourceSettings.size = sourceSettings.size ?? defaults.size
-            sourceSettings.opacity = sourceSettings.opacity ?? defaults.opacity
+            sourceSettings.size = resolvedSize(
+                sourceSettings.size, globalValue: normalized.global.size,
+                style: sourceSettings.style ?? normalized.global.style
+            )
+            sourceSettings.opacity = resolvedOpacity(sourceSettings.opacity, globalValue: normalized.global.opacity)
             sourceSettings.color = sourceSettings.color ?? defaults.color
 
             normalized.perSource[source] = sourceSettings

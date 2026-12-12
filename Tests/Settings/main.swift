@@ -11,11 +11,22 @@ final class TestDefaults: UserDefaults {
 }
 
 final class TestFiles: FileManager, @unchecked Sendable {
-    private(set) var directoryReads = 0
+    private let lock = NSLock()
+    private var reads = 0
+    var directoryReads: Int { lock.withLock { reads } }
     override func contentsOfDirectory(at url: URL, includingPropertiesForKeys keys: [URLResourceKey]?,
                                       options mask: FileManager.DirectoryEnumerationOptions = []) throws -> [URL] {
-        directoryReads += 1
+        precondition(!Thread.isMainThread, "The settings panel scanned the library on the main thread")
+        lock.withLock { reads += 1 }
         return try super.contentsOfDirectory(at: url, includingPropertiesForKeys: keys, options: mask)
+    }
+}
+
+func waitForSettings(_ condition: () -> Bool, file: StaticString = #fileID, line: UInt = #line) {
+    let deadline = ProcessInfo.processInfo.systemUptime + 4
+    while !condition() {
+        precondition(ProcessInfo.processInfo.systemUptime < deadline, "Timed out", file: file, line: line)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.005))
     }
 }
 
@@ -35,8 +46,11 @@ setbuf(stdout, nil)
 let app = NSApplication.shared
 app.setActivationPolicy(.prohibited)
 let controller = ControlPanelController(settingsStore: store, imageAssetStore: assets)
+StatusItemController(settingsStore: store).checkMenu()
 controller.checkControls()
 try controller.checkBadges()
+try controller.checkBadgeRecipes()
+try controller.checkAsyncResults()
 controller.checkLayout()
 controller.checkReset()
 controller.checkScrolling()

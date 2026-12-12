@@ -1,12 +1,12 @@
 import AppKit
 import ApplicationServices
 
-private enum FullScreenSpaceDetector {
+enum FullScreenSpaceDetector {
     private static let fullScreenAttribute = "AXFullScreen" as CFString
     private static let frameTolerance: CGFloat = 2
     private static let fullScreenPresentationLayer = Int(CGWindowLevelForKey(.statusWindow)) + 1
 
-    static func isFullScreenWindowVisible() -> Bool {
+    static func isFullScreenWindowVisible(screenWidths: [CGFloat], isCancelled: () -> Bool) -> Bool {
         guard let windowInfo = CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements],
             kCGNullWindowID
@@ -14,6 +14,17 @@ private enum FullScreenSpaceDetector {
             return false
         }
 
+        guard !isCancelled() else { return false }
+        return hasFullScreenWindow(in: windowInfo, screenWidths: screenWidths,
+                                   isCancelled: isCancelled, matchesAccessibilityWindow: hasMatchingWindow)
+    }
+
+    static func hasFullScreenWindow(
+        in windowInfo: [[String: Any]],
+        screenWidths: [CGFloat],
+        isCancelled: () -> Bool = { false },
+        matchesAccessibilityWindow: @escaping (pid_t, [CGRect], () -> Bool) -> Bool
+    ) -> Bool {
         let currentProcessID = ProcessInfo.processInfo.processIdentifier
         var visibleFramesByProcess: [pid_t: [CGRect]] = [:]
         var presentationMarkerProcesses: Set<pid_t> = []
@@ -35,7 +46,7 @@ private enum FullScreenSpaceDetector {
                 layer == fullScreenPresentationLayer,
                 (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue == 0,
                 frame.height <= 100,
-                NSScreen.screens.contains(where: { abs($0.frame.width - frame.width) <= frameTolerance })
+                screenWidths.contains(where: { abs($0 - frame.width) <= frameTolerance })
             {
                 // macOS adds this transparent, app-owned menu-bar presentation window
                 // only while that app is occupying a native full-screen Space.
@@ -46,26 +57,40 @@ private enum FullScreenSpaceDetector {
         if presentationMarkerProcesses.contains(where: { visibleFramesByProcess[$0]?.isEmpty == false }) {
             return true
         }
+        guard !visibleFramesByProcess.isEmpty, !isCancelled() else { return false }
 
-        for (processID, visibleFrames) in visibleFramesByProcess {
-            let application = AXUIElementCreateApplication(processID)
-            var windowsValue: CFTypeRef?
-            guard
-                AXUIElementCopyAttributeValue(
-                    application,
-                    kAXWindowsAttribute as CFString,
-                    &windowsValue
-                ) == .success,
-                let windows = windowsValue as? [AXUIElement]
-            else {
-                continue
-            }
-
-            for window in windows where isFullScreen(window) {
-                guard let accessibilityFrame = frame(of: window) else { continue }
-                if visibleFrames.contains(where: { approximatelyEqual($0, accessibilityFrame) }) {
-                    return true
+        // AX requests to a single client stay serial. A few slow clients on
+        // different connections should not each add a full timeout to a reveal.
+        let lock = NSLock()
+        var found = false
+        func shouldStop() -> Bool { isCancelled() || lock.withLock { found } }
+        DispatchQueue.concurrentPerform(iterations: min(3, visibleFramesByProcess.count)) { _ in
+            while !shouldStop(), let client = lock.withLock({ visibleFramesByProcess.popFirst() }) {
+                if matchesAccessibilityWindow(client.key, client.value, shouldStop) {
+                    lock.withLock { found = true }
+                    break
                 }
+            }
+        }
+        return found
+    }
+
+    private static func hasMatchingWindow(processID: pid_t, visibleFrames: [CGRect], isCancelled: () -> Bool) -> Bool {
+        let application = AXUIElementCreateApplication(processID)
+        AXUIElementSetMessagingTimeout(application, 0.2)
+        var windowsValue: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(application, kAXWindowsAttribute as CFString, &windowsValue) == .success,
+              let windows = windowsValue as? [AXUIElement] else { return false }
+
+        for window in windows {
+            guard !isCancelled() else { return false }
+            AXUIElementSetMessagingTimeout(window, 0.2)
+            guard
+                isFullScreen(window), !isCancelled(),
+                let accessibilityFrame = frame(of: window, isCancelled: isCancelled)
+            else { continue }
+            if visibleFrames.contains(where: { approximatelyEqual($0, accessibilityFrame) }) {
+                return true
             }
         }
 
@@ -84,7 +109,7 @@ private enum FullScreenSpaceDetector {
         return number.boolValue
     }
 
-    private static func frame(of window: AXUIElement) -> CGRect? {
+    private static func frame(of window: AXUIElement, isCancelled: () -> Bool) -> CGRect? {
         var positionValue: CFTypeRef?
         var sizeValue: CFTypeRef?
 
@@ -94,6 +119,7 @@ private enum FullScreenSpaceDetector {
                 kAXPositionAttribute as CFString,
                 &positionValue
             ) == .success,
+            !isCancelled(),
             AXUIElementCopyAttributeValue(
                 window,
                 kAXSizeAttribute as CFString,
@@ -127,6 +153,94 @@ private enum FullScreenSpaceDetector {
             && abs(lhs.width - rhs.width) <= frameTolerance
             && abs(lhs.height - rhs.height) <= frameTolerance
     }
+}
+
+/// The main queue owns the lifecycle. One scan may be in flight and only the
+/// latest pending screen snapshot is retained. A slow AX client never blocks UI.
+final class FullScreenMonitor {
+    typealias Probe = ([CGFloat], () -> Bool) -> Bool
+    static let settlingInterval: TimeInterval = 0.35
+
+    private final class Scan {
+        private let lock = NSLock()
+        private var cancelled = false
+        func cancel() { lock.withLock { cancelled = true } }
+        func isCancelled() -> Bool { lock.withLock { cancelled } }
+    }
+
+    private let worker = DispatchQueue(label: "InputDolmeng.FullScreen", qos: .userInitiated)
+    private let probe: Probe
+    private var running: Scan?
+    private var pending: [CGFloat]?
+    private var settledCheck: Timer?
+    private var latestWidths: [CGFloat] = []
+    private(set) var isActive = false
+    private(set) var isFullScreen: Bool?
+    var onChange: (() -> Void)?
+
+    init(probe: @escaping Probe = FullScreenSpaceDetector.isFullScreenWindowVisible) {
+        self.probe = probe
+    }
+
+    func update(screenWidths: [CGFloat], afterTransition: Bool) {
+        guard !isActive || afterTransition else { return }
+        isActive = true
+        request(screenWidths)
+        guard afterTransition else { return }
+        // Move one deadline rather than enqueueing a delayed job for every event.
+        latestWidths = screenWidths
+        let deadline = Date(timeIntervalSinceNow: Self.settlingInterval)
+        if let settledCheck {
+            settledCheck.fireDate = deadline
+            return
+        }
+        let check = Timer(fire: deadline, interval: 0, repeats: false) { [weak self] _ in
+            guard let self, self.isActive else { return }
+            self.settledCheck = nil
+            self.request(self.latestWidths)
+        }
+        settledCheck = check
+        RunLoop.main.add(check, forMode: .common)
+    }
+
+    func stop() {
+        isActive = false
+        settledCheck?.invalidate()
+        settledCheck = nil
+        latestWidths = []
+        pending = nil
+        running?.cancel()
+        isFullScreen = nil
+    }
+
+    private func request(_ screenWidths: [CGFloat]) {
+        if let running {
+            running.cancel()
+            pending = screenWidths
+            return
+        }
+
+        let scan = Scan()
+        running = scan
+        worker.async { [weak self, probe] in
+            let result = autoreleasepool {
+                !scan.isCancelled() && probe(screenWidths, scan.isCancelled)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.running = nil
+                if let latest = self.pending {
+                    self.pending = nil
+                    self.request(latest)
+                } else if self.isActive, !scan.isCancelled(), self.isFullScreen != result {
+                    self.isFullScreen = result
+                    self.onChange?()
+                }
+            }
+        }
+    }
+
+    deinit { stop() }
 }
 
 /// Follow atomic file replacement as well as in-place edits. When the selected
@@ -177,7 +291,6 @@ final class OverlayCoordinator {
         let indicatorID: String
     }
 
-    var onDisplayIndicatorOriginChange: ((String, CGPoint, CGSize) -> Void)?
     var onDisplayIndicatorReferenceScreenSizeInferred: ((CGSize) -> Void)?
 
     private var appSettings = AppSettings.makeDefaults()
@@ -189,10 +302,9 @@ final class OverlayCoordinator {
     private var currentResolvedSettings = AppSettings.makeDefaults().resolvedIndicatorSettings(for: .unknown)
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
     private var imageMonitors: [String: IndicatorFileMonitor] = [:]
-    private var settledEnvironmentCheck: DispatchWorkItem?
+    private let fullScreenMonitor = FullScreenMonitor()
+    private var settlingUntil: TimeInterval = 0
     private var isDockIndicatorVisible = true
-    private var isDisplayIndicatorEditingEnabled = false
-    private var isFullScreenSuppressed = false
     private var screenEntries: [ScreenEntry] = []
 
     func start() {
@@ -202,13 +314,13 @@ final class OverlayCoordinator {
         addObserver(center: NSWorkspace.shared.notificationCenter, name: NSWorkspace.activeSpaceDidChangeNotification)
         addObserver(center: NSWorkspace.shared.notificationCenter, name: NSWorkspace.didActivateApplicationNotification)
         updateImageMonitors()
-        refreshFullScreenSuppression()
+        fullScreenMonitor.onChange = { [weak self] in self?.positionDisplayIndicators() }
         positionDisplayIndicators()
     }
 
     func stop() {
-        settledEnvironmentCheck?.cancel()
-        settledEnvironmentCheck = nil
+        fullScreenMonitor.stop()
+        settlingUntil = 0
         imageMonitors.removeAll()
         for (center, observer) in observers {
             center.removeObserver(observer)
@@ -223,10 +335,8 @@ final class OverlayCoordinator {
         let placementChanged = appSettings.global.placementMode != settings.global.placementMode
         appSettings = settings
         if placementChanged {
-            settledEnvironmentCheck?.cancel()
-            settledEnvironmentCheck = nil
+            fullScreenMonitor.stop()
             teardownPanels()
-            refreshFullScreenSuppression()
         }
         updateImageMonitors()
         refreshResolvedSettings()
@@ -240,7 +350,8 @@ final class OverlayCoordinator {
     }
 
     func updateCaret(_ quartzRect: CGRect?) {
-        guard appSettings.global.placementMode == .followCaret, quartzCaretRect != quartzRect else { return }
+        guard !observers.isEmpty, appSettings.global.placementMode == .followCaret,
+              quartzCaretRect != quartzRect else { return }
         quartzCaretRect = quartzRect
         positionCaretIndicator()
     }
@@ -252,38 +363,23 @@ final class OverlayCoordinator {
         positionDisplayIndicators()
     }
 
-    func setDisplayIndicatorEditingEnabled(_ isEnabled: Bool) {
-        isDisplayIndicatorEditingEnabled = isEnabled
-        if isEnabled {
-            isDockIndicatorVisible = true
-        }
-        positionDisplayIndicators()
-    }
-
     private func addObserver(center: NotificationCenter, name: Notification.Name) {
         let observer = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-            self?.handleEnvironmentChange()
+            guard let self, !self.observers.isEmpty else { return }
+            // An idle reveal or mode change can land inside the Space animation.
+            // Remember that transition without starting any hidden scans.
+            self.settlingUntil = ProcessInfo.processInfo.systemUptime + FullScreenMonitor.settlingInterval
+            if name == NSApplication.didChangeScreenParametersNotification {
+                self.refreshScreenEntries()
+                self.positionDisplayIndicators(afterTransition: true)
+            } else if self.fullScreenMonitor.isActive {
+                // App and Space switches do not alter saved display geometry.
+                // Reposition only if the asynchronous decision changes.
+                self.fullScreenMonitor.update(screenWidths: self.screenEntries.map { $0.screen.frame.width },
+                                              afterTransition: true)
+            }
         }
         observers.append((center, observer))
-    }
-
-    private func handleEnvironmentChange() {
-        refreshScreenEntries()
-        refreshFullScreenSuppression()
-        positionDisplayIndicators()
-
-        // Only the latest transition needs the delayed full-screen check.
-        settledEnvironmentCheck?.cancel()
-        guard appSettings.global.placementMode == .fixed else { return }
-        let check = DispatchWorkItem { [weak self] in
-            guard let self, !self.observers.isEmpty else { return }
-            self.settledEnvironmentCheck = nil
-            let wasSuppressed = self.isFullScreenSuppressed
-            self.refreshFullScreenSuppression()
-            if self.isFullScreenSuppressed != wasSuppressed { self.positionDisplayIndicators() }
-        }
-        settledEnvironmentCheck = check
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: check)
     }
 
     private func updateImageMonitors() {
@@ -307,10 +403,6 @@ final class OverlayCoordinator {
                 self.positionDisplayIndicators()
             }
         }
-    }
-
-    private func refreshFullScreenSuppression() {
-        isFullScreenSuppressed = appSettings.global.placementMode == .fixed && FullScreenSpaceDetector.isFullScreenWindowVisible()
     }
 
     private func refreshScreenEntries() {
@@ -340,7 +432,8 @@ final class OverlayCoordinator {
         }
     }
 
-    private func positionDisplayIndicators() {
+    private func positionDisplayIndicators(afterTransition: Bool = false) {
+        guard !observers.isEmpty else { return }
         if screenEntries.isEmpty {
             refreshScreenEntries()
         }
@@ -353,17 +446,28 @@ final class OverlayCoordinator {
 
         syncDisplayPanelIDs()
 
-        guard shouldShowDisplayIndicators else {
+        // A window can enter or leave full screen while idle without an app or
+        // Space change. Don't flash the previous decision on the next reveal.
+        let global = appSettings.global
+        guard currentResolvedSettings.shouldDisplay,
+              global.alwaysShowsDockIndicator || (global.showsDockIndicator && isDockIndicatorVisible),
+              let referenceScreen = screenEntries.first?.screen else {
+            fullScreenMonitor.stop()
             hideDisplayPanels()
             return
         }
 
-        guard let referenceScreen = screenEntries.first?.screen else {
+        if afterTransition || !fullScreenMonitor.isActive {
+            fullScreenMonitor.update(screenWidths: screenEntries.map { $0.screen.frame.width },
+                                     afterTransition: afterTransition || ProcessInfo.processInfo.systemUptime < settlingUntil)
+        }
+        // During startup or a return from Follow Caret, never flash fixed panels
+        // in a full-screen Space before the first result is available.
+        guard fullScreenMonitor.isFullScreen == false else {
             hideDisplayPanels()
             return
         }
 
-        let interactive = isDisplayIndicatorEditingEnabled
         let rendering = HaloView.Rendering(currentResolvedSettings)
         let indicatorSize = rendering.fitted(in: referenceScreen.frame.size).visualSize
 
@@ -378,7 +482,6 @@ final class OverlayCoordinator {
                 let key = PanelKey(displayID: entry.displayID, indicatorID: indicator.id)
                 let panel = ensureDisplayPanel(key: key)
                 panel.updateRendering(fitted)
-                panel.setInteractive(interactive)
                 panel.move(
                     to: displayIndicatorCenter(for: indicator, in: entry.screen, indicatorSize: fitted.visualSize),
                     on: entry.screen
@@ -399,18 +502,29 @@ final class OverlayCoordinator {
         let caret = CGRect(x: rect.minX, y: primaryScreen.frame.maxY - rect.maxY,
                            width: rect.width, height: rect.height)
         let midpoint = CGPoint(x: caret.midX, y: caret.midY)
-        guard let entry = screenEntries.first(where: { NSMouseInRect(midpoint, $0.screen.frame, false) }) else {
+        guard let entry = Self.caretScreen(at: midpoint, in: screenEntries, frame: { $0.screen.frame }) else {
             caretPanel?.hide()
             return
         }
 
         let panel = caretPanel ?? OverlayPanel(joinsFullScreenSpaces: true)
         if caretDisplayID != entry.displayID {
-            panel.updateRendering(rendering(on: entry.screen))
+            panel.updateRendering(HaloView.Rendering(currentResolvedSettings).fitted(in: entry.screen.frame.size))
             caretPanel = panel
             caretDisplayID = entry.displayID
         }
         panel.followCaret(caret, on: entry.screen)
+    }
+
+    static func caretScreen<Screen>(at point: CGPoint, in screens: [Screen], frame: (Screen) -> CGRect) -> Screen? {
+        // Keep AppKit's tie-break at a shared edge. A zero-width insertion point
+        // can also land exactly on an outer edge that NSMouseInRect excludes.
+        if let match = screens.first(where: { NSMouseInRect(point, frame($0), false) }) { return match }
+        return screens.first {
+            let bounds = frame($0)
+            return point.x >= bounds.minX && point.x <= bounds.maxX &&
+                point.y >= bounds.minY && point.y <= bounds.maxY
+        }
     }
 
     private func persistInferredLegacyReferenceSizeIfNeeded(indicatorSize: CGSize) -> Bool {
@@ -431,31 +545,8 @@ final class OverlayCoordinator {
 
     private func hideDisplayPanels() {
         for panel in displayPanels.values {
-            panel.setInteractive(false)
             panel.hide()
         }
-    }
-
-    private var shouldShowDisplayIndicators: Bool {
-        !isFullScreenSuppressed
-            && currentResolvedSettings.shouldDisplay
-            && (
-                appSettings.global.showsDockIndicator
-                    || appSettings.global.alwaysShowsDockIndicator
-                    || isDisplayIndicatorEditingEnabled
-            )
-            && (
-                appSettings.global.alwaysShowsDockIndicator
-                    || isDockIndicatorVisible
-                    || isDisplayIndicatorEditingEnabled
-            )
-    }
-
-    private func activeScreenEntry() -> ScreenEntry? {
-        let currentMouseLocation = NSEvent.mouseLocation
-        return screenEntries.first(where: { $0.screen.frame.contains(currentMouseLocation) })
-            ?? screenEntries.first(where: { $0.screen == NSScreen.main })
-            ?? screenEntries.first
     }
 
     private func refreshResolvedSettings() {
@@ -468,12 +559,6 @@ final class OverlayCoordinator {
         }
 
         let panel = OverlayPanel()
-        panel.onHaloDragged = { [weak self] centerPoint in
-            self?.handleDisplayHaloDragged(indicatorID: key.indicatorID, centerPoint: centerPoint)
-        }
-        panel.onHaloDragEnded = { [weak self] centerPoint in
-            self?.handleDisplayHaloDragged(indicatorID: key.indicatorID, centerPoint: centerPoint)
-        }
         displayPanels[key] = panel
         return panel
     }
@@ -516,38 +601,5 @@ final class OverlayCoordinator {
             indicatorSize: indicatorSize,
             referenceScreenSize: referenceScreenSize
         )
-    }
-
-    private func handleDisplayHaloDragged(indicatorID: String, centerPoint: CGPoint) {
-        guard let screen = screen(containing: centerPoint) else { return }
-        let origin = displayIndicatorOrigin(from: centerPoint, in: screen)
-        onDisplayIndicatorOriginChange?(indicatorID, origin, screen.frame.size)
-    }
-
-    private func screen(containing point: CGPoint) -> NSScreen? {
-        screenEntries.first(where: { $0.screen.frame.contains(point) })?.screen
-            ?? activeScreenEntry()?.screen
-    }
-
-    private func displayIndicatorOrigin(from centerPoint: CGPoint, in screen: NSScreen) -> CGPoint {
-        let indicatorSize = rendering(on: screen).visualSize
-        let halfWidth = indicatorSize.width / 2
-        let halfHeight = indicatorSize.height / 2
-        let maxX = max(0, screen.frame.width - indicatorSize.width)
-        let maxY = max(0, screen.frame.height - indicatorSize.height)
-
-        let localOrigin = CGPoint(
-            x: centerPoint.x - screen.frame.minX - halfWidth,
-            y: centerPoint.y - screen.frame.minY - halfHeight
-        )
-
-        return CGPoint(
-            x: min(max(round(localOrigin.x), 0), maxX),
-            y: min(max(round(localOrigin.y), 0), maxY)
-        )
-    }
-
-    private func rendering(on screen: NSScreen) -> HaloView.Rendering {
-        HaloView.Rendering(currentResolvedSettings).fitted(in: screen.frame.size)
     }
 }

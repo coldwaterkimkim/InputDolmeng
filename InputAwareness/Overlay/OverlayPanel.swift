@@ -1,16 +1,9 @@
 import AppKit
 
-private final class OverlayRootView: NSView {
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        for subview in subviews.reversed() {
-            let localPoint = convert(point, to: subview)
-            if let hitView = subview.hitTest(localPoint) {
-                return hitView
-            }
-        }
-
-        return nil
-    }
+// Placement is edited in the separate layout window. No part of an overlay
+// should handle a click, including the transparent margin around the halo.
+final class OverlayRootView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
 final class OverlayPanel: NSPanel {
@@ -28,9 +21,6 @@ final class OverlayPanel: NSPanel {
     private var lastHaloFrame = CGRect.null
     private var currentCenterPoint: CGPoint?
     private var currentScreen: NSScreen?
-
-    var onHaloDragged: ((CGPoint) -> Void)?
-    var onHaloDragEnded: ((CGPoint) -> Void)?
 
     init(joinsFullScreenSpaces: Bool = false) {
         let initialSize = HaloView.preferredSize(for: AppSettings.makeDefaults().resolvedIndicatorSettings(for: .unknown))
@@ -60,12 +50,6 @@ final class OverlayPanel: NSPanel {
 
         haloView.frame = rootView.bounds
         haloView.autoresizingMask = []
-        haloView.onDragChanged = { [weak self] localCenterPoint in
-            self?.forwardDrag(localCenterPoint, ended: false)
-        }
-        haloView.onDragEnded = { [weak self] localCenterPoint in
-            self?.forwardDrag(localCenterPoint, ended: true)
-        }
         rootView.addSubview(haloView)
 
         updateResolvedSettings(AppSettings.makeDefaults().resolvedIndicatorSettings(for: .unknown))
@@ -131,30 +115,24 @@ final class OverlayPanel: NSPanel {
     }
 
     func followCaret(_ caret: CGRect, on screen: NSScreen) {
+        let center = Self.caretCenter(caret, badgeHeight: haloView.visualSize.height, screenFrame: screen.frame)
+        move(to: center, on: screen)
+    }
+
+    static func caretCenter(_ caret: CGRect, badgeHeight height: CGFloat, screenFrame: CGRect) -> CGPoint {
         let gap: CGFloat = 3
-        let height = haloView.visualSize.height
         let below = caret.minY - gap
         // Only flip above when the full badge cannot fit below this line.
-        let centerY = below - height >= screen.frame.minY
+        let centerY = below - height >= screenFrame.minY
             ? below - height / 2
             : caret.maxY + gap + height / 2
-        move(to: CGPoint(x: caret.midX, y: centerY), on: screen)
+        return CGPoint(x: caret.midX, y: centerY)
     }
 
     func hide() {
         currentCenterPoint = nil
         if isVisible {
             orderOut(nil)
-        }
-    }
-
-    func setInteractive(_ isEnabled: Bool) {
-        guard haloView.isInteractive != isEnabled else { return }
-        haloView.isInteractive = isEnabled
-        ignoresMouseEvents = !isEnabled
-
-        if isEnabled, isVisible {
-            orderFrontRegardless()
         }
     }
 
@@ -207,19 +185,6 @@ final class OverlayPanel: NSPanel {
         }
         if lastHaloFrame != layout.haloFrame {
             haloView.frame = layout.haloFrame
-        }
-    }
-
-    private func forwardDrag(_ localCenterPoint: CGPoint, ended: Bool) {
-        let screenCenterPoint = CGPoint(
-            x: frame.minX + localCenterPoint.x,
-            y: frame.minY + localCenterPoint.y
-        )
-
-        if ended {
-            onHaloDragEnded?(screenCenterPoint)
-        } else {
-            onHaloDragged?(screenCenterPoint)
         }
     }
 

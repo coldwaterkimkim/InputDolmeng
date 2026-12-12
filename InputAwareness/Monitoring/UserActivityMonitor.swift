@@ -10,6 +10,8 @@ final class UserActivityMonitor {
     private var globalKeyboardMonitor: Any?
     private var hasOfferedAccessibilityAccess = false
 
+    deinit { stop() }
+
     func start() {
         guard localMonitor == nil else { return }
         let pointerEvents: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]

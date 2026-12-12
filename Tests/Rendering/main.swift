@@ -182,3 +182,9 @@ for (i, url) in [inbox, other].enumerated() {
 }
 for count in [1, 8] { switches([inbox.path, other.path], count: count, rounds: 30) }
 print("PASS rendering: PNG integrity, alpha, long labels, reload, eviction, 29 pt × 1/8 views, 200/30 switches")
+verifyFullScreenPolicy()
+verifyFullScreenLifecycle()
+verifyOverlayLifecycle()
+verifyCaretBoundaries()
+try verifyConcurrentImports(in: root)
+print("PASS full-screen transitions, 8/16 fixed panels, idle, restart, screen edges, click-through and concurrent PNG imports")

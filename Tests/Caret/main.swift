@@ -39,6 +39,8 @@ final class Fixture: CaretAccessibility {
     var first: AXUIElement?
     var hitElement: AXUIElement?
     var hitPoints = [CGPoint]()
+    var revision: UInt32 = 0
+    var scrollReads = 0
     var writable = false
     var calls = 0
     var geometryQueries = 0
@@ -68,6 +70,29 @@ final class Fixture: CaretAccessibility {
         attrs[field]![kAXNumberOfCharactersAttribute] = NSNumber(value: count)
     }
 
+    // Replay the 55-row editor where scrolling left all range and marker
+    // rectangles unchanged, but hit testing eventually changed.
+    func setOverflow(isBlank: Bool) -> CGRect {
+        let glyph = rect(644, 1018, 19, width: 8)
+        let line = rect(644, 1016, 23, width: 773)
+        let caret = isBlank ? rect(644, 1016, 23) : rect(652, 1018, 19)
+        let screen = rect(8, 46, 1058, width: 1694)
+        frame(editor, rect(644, 97, 942, width: 773))
+        frame(viewport, screen)
+        attrs[editor]![kAXParentAttribute] = container
+        attrs[container] = [kAXRoleAttribute: kAXGroupRole as NSString, kAXParentAttribute: viewport]
+        frame(container, rect(631, 737, 350, width: 810))
+        attrs[overlay] = [kAXSubroleAttribute: "AXEmptyGroup" as NSString]
+        frame(overlay, screen)
+        frame(paragraph, isBlank ? line : glyph)
+        set(55, count: 55)
+        attrs[editor]![kAXVisibleCharacterRangeAttribute] = selection(0, 55)
+        attrs[editor]!["AXSelectedTextMarkerRange"] = markers(55, 55)
+        markerElement = paragraph
+        markerBox = isBlank ? line : caret
+        return caret
+    }
+
     override func configure(_ e: AXUIElement) {}
     override func attribute(_ e: AXUIElement, _ name: String) -> CFTypeRef? {
         precondition(name != kAXValueAttribute && name != kAXSelectedTextAttribute)
@@ -83,6 +108,10 @@ final class Fixture: CaretAccessibility {
     }
     override func writable(_ e: AXUIElement, _ name: String) -> Bool { writable }
     override func firstChild(_ e: AXUIElement) -> AXUIElement? { first }
+    override func scrollCount() -> UInt32 {
+        scrollReads += 1
+        return revision
+    }
     override func hit(_ e: AXUIElement, at point: CGPoint) -> AXUIElement? {
         precondition(e == app)
         hitPoints.append(point)
@@ -122,7 +151,7 @@ func test(_ name: String, _ run: (Fixture, CaretResolver) -> Void) {
     print("PASS \(name) (\(passed - before))")
 }
 extension CaretResolver {
-    func read(_ time: Double = 1) -> CGRect? { resolve(app: app, available: true, now: time) }
+    func read(_ time: Double = 1) -> CGRect? { resolve(app: app, available: true, clock: { time }) }
     @discardableResult
     func feed(_ box: CGRect?, _ time: Double, now: Double? = nil) -> Bool {
         receive(SupplementalCaret(rect: box, sampledAt: time), now: now ?? time)
@@ -157,6 +186,119 @@ test("TextEdit empty first line, composition, newline, following lines and scrol
     f.glyphs[82] = rect(192, 652, 13, width: 7)
     p.feed(rect(199, 490, 13), 1.1)
     check(p.read(1.2) == nil, "out of scroll area hides even with valid IMK sample")
+}
+
+// Captured with an isolated AppKit wrapping title. AX gives an empty
+// insertion range one line above the first painted glyph, inset in the cell.
+func emptyTitle(_ f: Fixture) {
+    f.attrs[editor]![kAXRoleAttribute] = kAXTextFieldRole as NSString
+    f.frame(editor, rect(645, 338, 110, width: 220))
+    f.frame(viewport, rect(610, 229, 312, width: 490))
+    f.caret = rect(652, 324, 19)
+}
+
+test("empty wrapping title, IME, second line and return to empty") { f, p in
+    emptyTitle(f)
+    let first = rect(652, 343, 19)
+    check(p.read() == first, "empty first line with interior padding")
+    p.feed(rect(652, 362, 19), 1.1)
+    check(p.read(1.2) == first && p.read(11) == first, "no dependency on helper or active typing")
+    let before = f.calls
+    check(p.read(12) == first && f.calls - before == 5, "no additional idle AX requests")
+    f.set(1, count: 1)
+    f.caret = rect(666, 324, 19)
+    f.glyphs[0] = rect(652, 343, 19, width: 14)
+    check(p.read(13) == rect(666, 343, 19), "composition uses actual glyph")
+    f.set(34, count: 34)
+    f.caret = rect(725, 343, 19)
+    f.glyphs[33] = rect(717, 362, 19, width: 8)
+    check(p.read(14) == rect(725, 362, 19), "wrapped end of line two")
+    f.set(0, count: 0)
+    f.caret = first
+    check(p.read(15) == first, "a correct insertion must never be shifted")
+    f.caret = rect(652, 324, 19)
+    check(p.read(16) == first, "empty again after clearing")
+    f.frame(editor, rect(645, 338, 92, width: 220))
+    f.caret = rect(652, 321, 24)
+    check(p.read(17) == rect(652, 345, 24), "uses line height, including different padding")
+}
+
+test("inset rule preserves verified zero-length ranges and the existing edge tolerance") { f, p in
+    emptyTitle(f)
+    f.attrs[editor]![kAXVisibleCharacterRangeAttribute] = selection(0)
+    f.attrs[editor]![kAXSelectedTextRangesAttribute] = [selection(0)] as NSArray
+    check(p.read() == rect(652, 343, 19), "empty visible range and selection agree")
+    f.caret = rect(652, 328, 19)
+    check(p.read(2) == f.caret, "center already within the original edge tolerance")
+    f.attrs[editor]![kAXRoleAttribute] = kAXTextAreaRole as NSString
+    f.caret = rect(652, 320, 19)
+    check(p.read(3) == rect(652, 339, 19), "text area with one-point error retains its existing correction")
+}
+
+test("line break as the very first character in a wrapping title") { f, p in
+    emptyTitle(f)
+    check(p.read() == rect(652, 343, 19), "initially empty")
+    f.set(1, count: 1)
+    f.caret = rect(652, 343, 19)
+    f.glyphs[0] = rect(652, 343, 19)
+    check(p.read(2) == rect(652, 362, 19), "a zero-width newline still advances one row")
+    f.frame(viewport, rect(645, 338, 24, width: 220))
+    check(p.read(2.1) == nil, "never move back to the first row when the second row is clipped")
+    f.frame(viewport, rect(610, 229, 312, width: 490))
+    check(p.read(2.2) == rect(652, 362, 19), "return to the complete field")
+    f.set(1, count: 2)
+    check(p.read(2.3) == f.caret, "an interior insertion does not inherit the empty-field correction")
+    f.attrs[app]![kAXFocusedUIElementAttribute] = second
+    f.set(1, count: 1, field: second)
+    check(p.read(3) == f.caret, "do not carry the correction to another editor")
+}
+
+test("a rejected inset must not set the following line convention") { f, p in
+    emptyTitle(f)
+    f.frame(viewport, rect(645, 340, 108, width: 220))
+    check(p.read() == nil, "top clipped")
+    f.frame(viewport, rect(610, 229, 312, width: 490))
+    f.set(1, count: 1)
+    f.caret = rect(652, 343, 19)
+    check(p.read(2) == f.caret, "no prior verified line correction")
+}
+
+test("no inferred line in ambiguous, clipped or ineligible fields") { _, _ in
+    let cases: [(String, (Fixture) -> Void)] = [
+        ("ordinary text area", { $0.attrs[editor]![kAXRoleAttribute] = kAXTextAreaRole as NSString }),
+        ("search", { $0.attrs[editor]![kAXSubroleAttribute] = kAXSearchFieldSubrole as NSString }),
+        ("secure", { $0.attrs[editor]![kAXSubroleAttribute] = kAXSecureTextFieldSubrole as NSString }),
+        ("single row", { $0.frame(editor, rect(645, 338, 30, width: 220)) }),
+        ("one line plus padding", { $0.frame(editor, rect(645, 338, 42, width: 220)) }),
+        ("partially scrolled", { $0.frame(viewport, rect(645, 340, 108, width: 220)) }),
+        ("half-point clipped", { $0.frame(viewport, rect(645, 338.5, 110, width: 220)) }),
+        ("clipped bottom", { $0.frame(viewport, rect(645, 330, 116, width: 220)) }),
+        ("unknown ancestor frame", { $0.attrs[viewport]![kAXSizeAttribute] = nil }),
+        ("missing character count", { $0.attrs[editor]![kAXNumberOfCharactersAttribute] = nil }),
+        ("missing selection", { $0.attrs[editor]![kAXSelectedTextRangeAttribute] = nil }),
+        ("conflicting selection", { $0.attrs[editor]![kAXSelectedTextRangesAttribute] = [selection(1)] as NSArray }),
+        ("nonempty selection", { $0.set(0, count: 0, length: 1) }),
+        ("out-of-range index", { $0.set(1, count: 0) }),
+        ("nonempty text", { $0.set(0, count: 1) }),
+        ("unexpected visible range", { $0.attrs[editor]![kAXVisibleCharacterRangeAttribute] = selection(1) }),
+        ("visible text despite zero count", { $0.attrs[editor]![kAXVisibleCharacterRangeAttribute] = selection(0, 1) }),
+        ("above field", { $0.caret = rect(652, 310, 19) }),
+        ("outside x", { $0.caret = rect(640, 324, 19) }),
+        ("painted width", { $0.caret = rect(652, 324, 19, width: 2) }),
+        ("focus lost", { $0.attrs[app]![kAXFocusedUIElementAttribute] = nil })
+    ]
+    for (name, alter) in cases {
+        let f = Fixture()
+        emptyTitle(f)
+        let p = CaretResolver(ax: f, now: 0)
+        check(p.read() == rect(652, 343, 19), "establish empty field")
+        alter(f)
+        check(p.read(2) == nil, name)
+    }
+    let f = Fixture()
+    emptyTitle(f)
+    f.attrs[editor]![kAXParentAttribute] = nil
+    check(CaretResolver(ax: f, now: 0).read() == nil, "no clipping ancestor at focus")
 }
 
 test("native search field, horizontal scroll and different fonts") { f, p in
@@ -203,7 +345,7 @@ test("same focus changes eligibility, permission and security") { f, p in
     f.writable = false
     check(p.read() == nil, "writability revoked")
     let calls = f.calls
-    check(p.resolve(app: app, available: false, now: 3) == nil && calls == f.calls, "no calls when secure or untrusted")
+    check(p.resolve(app: app, available: false, clock: { 3 }) == nil && calls == f.calls, "no calls when secure or untrusted")
     f.writable = true
     check(p.read(4) == f.caret, "restored without refocus")
     f.batchFailure = true
@@ -251,7 +393,7 @@ test("Chrome initial focus, asynchronous geometry and IMK timing") { f, p in
     check(!p.feed(box, 2.185), "pre-focus sample")
     p.feed(box, 2.21)
     check(p.read(2.22) == box, "sample for current editor")
-    check(p.resolve(app: app, available: false, now: 2.23) == nil, "secure input withdraws IMK")
+    check(p.resolve(app: app, available: false, clock: { 2.23 }) == nil, "secure input withdraws IMK")
     check(p.read(2.25) == nil, "secure boundary discards sample")
     f.attrs[second]![kAXSelectedTextRangeAttribute] = nil
     f.attrs[second]![kAXSelectedTextRangesAttribute] = [selection(0)] as NSArray
@@ -431,6 +573,8 @@ test("AX polling remains bounded in a stationary editor") { f, p in
     for _ in 0..<100 { _ = p.read() }
     check(f.calls - before == 500, "five AX operations per sample for a direct editor and one clipping viewport")
     check(p.nextInterval(moving: false) == 0.25, "idle editing interval")
+    check(p.scrollLayoutDelay() == nil && f.scrollReads == 0, "ordinary geometry never checks wheel activity")
+    check(p.scrollObservationTarget(previous: nil) == nil, "no extra AX registrations for ordinary editors")
 }
 
 test("empty Chromium editor duplicate focus stays visible until original expiry") { f, p in
@@ -577,25 +721,8 @@ test("editor mounting with a single empty paragraph and no marker") { f, p in
 
 for isBlank in [false, true] {
     test("overflowing editor with a stale \(isBlank ? "line" : "glyph") marker") { f, p in
-        let box = rect(644, 97, 942, width: 773)
         let screen = rect(8, 46, 1058, width: 1694)
-        let clip = rect(631, 737, 350, width: 810)
-        let glyph = rect(644, 1018, 19, width: 8)
-        let line = rect(644, 1016, 23, width: 773)
-        let caret = isBlank ? rect(644, 1016, 23) : rect(652, 1018, 19)
-        f.frame(editor, box)
-        f.frame(viewport, screen)
-        f.attrs[editor]![kAXParentAttribute] = container
-        f.attrs[container] = [kAXRoleAttribute: kAXGroupRole as NSString, kAXParentAttribute: viewport]
-        f.frame(container, clip)
-        f.attrs[overlay] = [kAXSubroleAttribute: "AXEmptyGroup" as NSString]
-        f.frame(overlay, screen)
-        f.frame(paragraph, isBlank ? line : glyph)
-        f.set(55, count: 55)
-        f.attrs[editor]![kAXVisibleCharacterRangeAttribute] = selection(0, 55)
-        f.attrs[editor]!["AXSelectedTextMarkerRange"] = markers(55, 55)
-        f.markerElement = paragraph
-        f.markerBox = isBlank ? line : caret
+        let caret = f.setOverflow(isBlank: isBlank)
         f.hitElement = overlay
         check(p.read() == caret && f.hitPoints.isEmpty, "do not hit-test the first sample")
         check(p.read(1.03) == caret && p.read(1.06) == caret, "no proof without an established hit")
@@ -627,6 +754,144 @@ for isBlank in [false, true] {
         let calls = f.hitPoints.count
         f.frame(container, screen)
         check(p.read(2.18) == caret && f.hitPoints.count == calls, "no hit tests in an unclipped editor")
+    }
+}
+
+test("trust edges survive startup and foreground replacement") { _, _ in
+    var state = CaretMonitorState()
+    state.start(trusted: true)
+    let first = state.nextSession()
+    check(state.accept(trusted: false, from: first), "permission revoked during startup")
+    check(!state.accept(trusted: false, from: first), "deduplicated")
+    let next = state.nextSession()
+    check(!state.accept(trusted: true, from: first), "discard late restoration from old session")
+    check(state.accept(trusted: true, from: next), "restoration seen by new worker")
+    let third = state.nextSession()
+    check(!state.accept(trusted: true, from: third), "switching apps is not a trust change")
+    state.stop()
+    check(!state.accept(trusted: false, from: third), "ignore pending callback after stop")
+    state.start(trusted: false)
+    let restarted = state.nextSession()
+    check(!state.accept(trusted: true, from: third), "previous run cannot report new state")
+    check(state.accept(trusted: true, from: restarted), "first restoration after restart")
+}
+
+test("wheel ticks only request a bounded recheck of a verified marker") { f, p in
+    let caret = f.setOverflow(isBlank: false)
+    f.hitElement = paragraph
+    f.revision = .max
+    check(p.read(1) == caret && p.read(1.1) == caret, "establish visible point")
+    check(p.scrollObservationTarget(previous: nil) == editor, "only a verified overflowing field subscribes")
+    for i in 1...240 {
+        let time = 1.1 + Double(i) * 0.25
+        guard p.read(time) == caret, p.nextInterval(moving: false) == 0.25, p.scrollLayoutDelay() == nil
+        else { fatalError("stationary editor must remain visible at the idle interval") }
+    }
+    f.revision &+= 1
+    check(p.scrollLayoutDelay() == 0.016, "layout notification after wheel wakes early, including counter wrap")
+    check(p.read(61.12) == caret && p.nextInterval(moving: false) == 0.032, "first hit may lag the wheel")
+    check(p.scrollLayoutDelay() == nil, "same wheel count cannot wake again")
+    check(p.read(61.16) == caret && p.nextInterval(moving: false) == 0.25, "no permanent acceleration")
+    f.revision &+= 1
+    f.set(54, count: 55, length: 1)
+    check(p.read(61.20) == nil && p.scrollLayoutDelay() == nil, "selection invalidates scroll evidence")
+    check(p.scrollObservationTarget(previous: editor) == editor, "no subscription churn while selection changes")
+    f.set(55, count: 55)
+    check(p.read(61.25) == caret && p.read(61.3) == caret, "reestablished after selection")
+    f.revision &+= 1
+    let n = f.scrollReads
+    check(p.resolve(app: app, available: false, clock: { 61.4 }) == nil, "unavailable input never displays")
+    check(p.scrollLayoutDelay() == nil && f.scrollReads == n, "secure or untrusted state stops wheel checks")
+    check(p.scrollObservationTarget(previous: editor) == nil, "stop observing on permission loss")
+}
+
+for blank in [false, true] {
+    test("incomplete marker data cannot revive a hidden \(blank ? "line" : "glyph")") { f, p in
+        let caret = f.setOverflow(isBlank: blank)
+        f.hitElement = paragraph
+        _ = p.read(1)
+        _ = p.read(1.1)
+        f.hitElement = overlay
+        _ = p.read(1.2)
+        check(p.read(1.24) == nil, "establish hidden marker")
+        f.revision &+= 1
+        let size = f.attrs[paragraph]![kAXSizeAttribute]
+        f.attrs[paragraph]![kAXSizeAttribute] = nil
+        p.feed(caret, 1.25)
+        check(p.read(1.26) == nil, "no old geometry through transient missing marker frame")
+        check(p.scrollLayoutDelay() == nil, "a consumed wheel tick cannot accelerate unrelated layout changes")
+        f.attrs[paragraph]![kAXSizeAttribute] = size
+        check(p.read(1.3) == nil, "evidence survives temporary failure")
+        f.hitElement = paragraph
+        check(p.read(1.34) == caret, "positive hit restores the marker")
+    }
+}
+
+for textField in [false, true] {
+    test(textField ? "multiline title with a marker" : "rich text heading with an editable ancestor") { f, p in
+        let caret = f.setOverflow(isBlank: false)
+        if textField {
+            f.attrs[editor]![kAXRoleAttribute] = kAXTextFieldRole as NSString
+        } else {
+            f.attrs[app]![kAXFocusedUIElementAttribute] = second
+            f.attrs[second]![kAXRoleAttribute] = "AXHeading" as NSString
+            f.attrs[second]!["AXEditableAncestor"] = editor
+        }
+        f.hitElement = paragraph
+        check(p.read(1) == caret && p.read(1.05) == caret, "marker visible")
+        f.revision += 1
+        f.hitElement = overlay
+        check(p.read(1.1) == caret && p.read(1.15) == nil, "hide a stale marker after scrolling")
+        f.hitElement = paragraph
+        check(p.read(1.2) == caret, "return to the same line")
+        f.set(0, count: 55, length: 55)
+        p.feed(caret, 1.25)
+        check(p.read(1.26) == nil, "selection still hides even with supplemental geometry")
+    }
+}
+
+test("helper sample expires while AX is still answering") { f, p in
+    let box = rect(223, 154, 20)
+    p.feed(box, 1.1)
+    check(p.read(1.12) == box, "fresh in the current session")
+    var now = 1.95
+    f.afterMissingBounds = { now += 0.22 }
+    check(p.resolve(app: app, available: true, clock: { now }) == nil,
+          "sample older than one second at the end of the request must not be drawn")
+}
+
+// Vary the distance to the next idle refresh by 1 ms across the full 250 ms
+// interval. The first hit after either scroll is deliberately one frame old.
+// This models scheduler delays only, not IPC or compositor wall time.
+test("one stale hit across all scroll phases") { _, _ in
+    for layoutEvent in [false, true] {
+        var hidden = [Int](), restored = [Int]()
+        for phase in 1...250 {
+            let f = Fixture(), p = CaretResolver(ax: f, now: 0)
+            _ = f.setOverflow(isBlank: false)
+            f.hitElement = paragraph
+            _ = p.read(0.25)
+            _ = p.read(0.50)
+            func delay(out: Bool) -> Int {
+                f.revision += 1
+                var ms = phase
+                if layoutEvent, let wake = p.scrollLayoutDelay() {
+                    ms = min(ms, Int((wake * 1_000).rounded()))
+                }
+                for probe in 0..<4 {
+                    if probe > 0 { f.hitElement = out ? overlay : paragraph }
+                    let result = p.read((out ? 1 : 2) + Double(ms) / 1_000)
+                    if (result == nil) == out { return ms }
+                    ms += Int((p.nextInterval(moving: false) * 1_000).rounded())
+                }
+                fatalError("no response to wheel activity")
+            }
+            hidden.append(delay(out: true))
+            restored.append(delay(out: false))
+        }
+        check(hidden.max()! <= (layoutEvent ? 80 : 314), "bounded scroll-out delay")
+        check(restored.max()! <= (layoutEvent ? 48 : 282), "bounded scroll-in delay")
+        print("Simulated max ms (layout event \(layoutEvent)): hide \(hidden.max()!), return \(restored.max()!)")
     }
 }
 

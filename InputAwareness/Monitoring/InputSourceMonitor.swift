@@ -56,6 +56,8 @@ final class InputSourceMonitor {
     private var workspaceActivationObserver: NSObjectProtocol?
     private var activationID: UInt = 0
 
+    deinit { stop() }
+
     func start() {
         guard !isStarted else { return }
         isStarted = true

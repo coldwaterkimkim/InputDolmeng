@@ -5,14 +5,16 @@ import Carbon
 /// Publishes the foreground editor's insertion rectangle in Accessibility (Quartz) screen coordinates.
 final class CaretMonitor {
     var onCaretChange: ((CGRect?) -> Void)?
+    var onAccessibilityTrustChange: ((Bool) -> Void)?
 
     private var activationObserver: NSObjectProtocol?
     private var session: CaretSession?
-    private var generation = 0
+    private var state = CaretMonitorState()
     private var lastRect: CGRect?
 
     func start() {
         guard activationObserver == nil else { return }
+        state.start(trusted: AXIsProcessTrusted())
         activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
         ) { [weak self] _ in self?.followFrontmostApp() }
@@ -25,6 +27,7 @@ final class CaretMonitor {
             NSWorkspace.shared.notificationCenter.removeObserver(activationObserver)
             self.activationObserver = nil
         }
+        state.stop()
         replaceSession(with: nil)
     }
 
@@ -37,6 +40,7 @@ final class CaretMonitor {
     }
 
     private func followFrontmostApp() {
+        guard activationObserver != nil else { return }
         let front = NSWorkspace.shared.frontmostApplication
         if session?.pid != front?.processIdentifier {
             replaceSession(with: front)
@@ -44,15 +48,19 @@ final class CaretMonitor {
     }
 
     private func replaceSession(with app: NSRunningApplication?) {
-        generation += 1
+        let version = state.nextSession()
         session?.stop()
         session = nil
         publish(nil)
         guard let app else { return }
-        let version = generation
-        let newSession = CaretSession(app: app) { [weak self] rect in
+        let newSession = CaretSession(app: app, reportTrust: { [weak self] trusted in
             DispatchQueue.main.async {
-                guard let self, self.generation == version else { return }
+                guard let self, self.state.accept(trusted: trusted, from: version) else { return }
+                self.onAccessibilityTrustChange?(trusted)
+            }
+        }) { [weak self] rect in
+            DispatchQueue.main.async {
+                guard let self, self.state.generation == version else { return }
                 // AX can complete after the app switch but before the activation notification.
                 guard rect == nil || NSWorkspace.shared.frontmostApplication?.processIdentifier == self.session?.pid else {
                     self.followFrontmostApp()
@@ -74,6 +82,27 @@ final class CaretMonitor {
     deinit { stop() }
 }
 
+/// Keep the last delivered trust value across foreground sessions. Each new
+/// worker reports its first reading, including a change during thread startup.
+struct CaretMonitorState {
+    private(set) var generation = 0
+    private var lastTrust: Bool?
+
+    mutating func start(trusted: Bool) { lastTrust = trusted }
+    mutating func stop() { lastTrust = nil }
+
+    mutating func nextSession() -> Int {
+        generation += 1
+        return generation
+    }
+
+    mutating func accept(trusted: Bool, from version: Int) -> Bool {
+        guard version == generation, let lastTrust, trusted != lastTrust else { return false }
+        self.lastTrust = trusted
+        return true
+    }
+}
+
 struct SupplementalCaret {
     let rect: CGRect?
     let sampledAt: TimeInterval
@@ -84,6 +113,8 @@ struct SupplementalCaret {
 private final class CaretSession {
     let pid: pid_t
     private let runningApp: NSRunningApplication
+    private let reportTrust: (Bool) -> Void
+    private var lastTrust: Bool?
     private let deliver: (CGRect?) -> Void
     private let lifecycle = NSLock()
     private var runLoop: CFRunLoop?
@@ -99,11 +130,14 @@ private final class CaretSession {
     private var previousRect: CGRect?
     private var fastUpdatesUntil: TimeInterval = 0
     private let editorNotifications = [kAXSelectedTextChangedNotification, kAXValueChangedNotification]
+    private let scrollNotifications = [kAXLayoutChangedNotification, kAXMovedNotification]
+    private var scrollEditor: AXUIElement?
 
-    init(app: NSRunningApplication, deliver: @escaping (CGRect?) -> Void) {
+    init(app: NSRunningApplication, reportTrust: @escaping (Bool) -> Void, deliver: @escaping (CGRect?) -> Void) {
         pid = app.processIdentifier
         runningApp = app
         self.app = AXUIElementCreateApplication(app.processIdentifier)
+        self.reportTrust = reportTrust
         self.deliver = deliver
     }
 
@@ -120,10 +154,7 @@ private final class CaretSession {
             if hasPendingSample { receiveSupplemental() }
             CFRunLoopRun()
             timer?.invalidate()
-            if let observer {
-                CFRunLoopRemoveSource(loop, AXObserverGetRunLoopSource(observer), .defaultMode)
-            }
-            observer = nil
+            disconnect()
             lifecycle.lock()
             runLoop = nil
             lifecycle.unlock()
@@ -187,9 +218,17 @@ private final class CaretSession {
             if AXUIElementSetAttributeValue(app, flag as CFString, kCFBooleanTrue) == .success { break }
         }
 
-        let created = AXObserverCreate(pid, { _, _, notification, context in
+        let created = AXObserverCreate(pid, { _, element, notification, context in
             guard let context else { return }
             let session = Unmanaged<CaretSession>.fromOpaque(context).takeUnretainedValue()
+            if notification as String == kAXLayoutChangedNotification || notification as String == kAXMovedNotification {
+                // Layout notifications are also emitted for unrelated animations.
+                // Only wake an editor already tracking a potentially clipped marker.
+                if session.resolver.editor == element, let delay = session.resolver.scrollLayoutDelay() {
+                    session.schedule(after: delay)
+                }
+                return
+            }
             let isFocusEvent = notification as String == kAXFocusedUIElementChangedNotification ||
                 notification as String == kAXFocusedWindowChangedNotification
             if isFocusEvent {
@@ -211,6 +250,15 @@ private final class CaretSession {
         initialized = true
     }
 
+    private func disconnect() {
+        if let observer {
+            CFRunLoopRemoveSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(observer), .defaultMode)
+        }
+        observer = nil
+        scrollEditor = nil
+        initialized = false
+    }
+
     private func schedule(after delay: TimeInterval) {
         let deadline = Date(timeIntervalSinceNow: delay)
         if let timer, timer.isValid {
@@ -227,18 +275,29 @@ private final class CaretSession {
     private func refresh() {
         timer = nil
         let oldEditor = resolver.editor
-        let available = AXIsProcessTrusted() && !IsSecureEventInputEnabled()
-        if available && !initialized { connect() }
-        let now = ProcessInfo.processInfo.systemUptime
-        let rect = resolver.resolve(app: app, available: available, now: now)
-        if oldEditor != resolver.editor {
-            observeEditor(from: oldEditor, to: resolver.editor)
-            noteMovement()
+        let trusted = AXIsProcessTrusted()
+        if lastTrust != trusted {
+            lastTrust = trusted
+            if !trusted { disconnect() }
+            reportTrust(trusted)
         }
+        let available = trusted && !IsSecureEventInputEnabled()
+        if available && !initialized { connect() }
+        let rect = resolver.resolve(app: app, available: available)
+        // The initial rectangle need not wait for notification registration IPC.
         if previousRect != rect {
             previousRect = rect
             if rect != nil { noteMovement() }
             deliver(rect)
+        }
+        if oldEditor != resolver.editor {
+            observe(editorNotifications, from: oldEditor, to: resolver.editor)
+            noteMovement()
+        }
+        let nextScrollEditor = resolver.scrollObservationTarget(previous: scrollEditor)
+        if nextScrollEditor != scrollEditor {
+            observe(scrollNotifications, from: scrollEditor, to: nextScrollEditor)
+            scrollEditor = nextScrollEditor
         }
         // A focus notification can precede the renderer exposing its editor.
         // Poll briefly through that gap, then slow down for idle non-text controls.
@@ -250,14 +309,14 @@ private final class CaretSession {
         fastUpdatesUntil = ProcessInfo.processInfo.systemUptime + 0.32
     }
 
-    private func observeEditor(from old: AXUIElement?, to new: AXUIElement?) {
+    private func observe(_ names: [String], from old: AXUIElement?, to new: AXUIElement?) {
         guard let observer else { return }
         if let old {
-            for name in editorNotifications { AXObserverRemoveNotification(observer, old, name as CFString) }
+            for name in names { AXObserverRemoveNotification(observer, old, name as CFString) }
         }
         if let new {
             let context = Unmanaged.passUnretained(self).toOpaque()
-            for name in editorNotifications { AXObserverAddNotification(observer, new, name as CFString, context) }
+            for name in names { AXObserverAddNotification(observer, new, name as CFString, context) }
         }
     }
 }
@@ -306,6 +365,12 @@ class CaretAccessibility {
         return result
     }
 
+    // A counter change only requests a new AX reading. No event tap, event
+    // payload, pointer location or typing data is required.
+    func scrollCount() -> UInt32 {
+        CGEventSource.counterForEventType(.combinedSessionState, eventType: .scrollWheel)
+    }
+
     func writable(_ element: AXUIElement, _ name: String) -> Bool {
         var result = DarwinBoolean(false)
         return AXUIElementIsAttributeSettable(element, name as CFString, &result) == .success && result.boolValue
@@ -328,7 +393,8 @@ final class CaretResolver {
     private var needsSample = false
     private var previousIndex: Int?
     private var previousFieldFrame: CGRect?
-    private var correctedLine = false
+    private enum LineCorrection { case none, oneLine, insetFirstLine }
+    private var lineCorrection: LineCorrection = .none
     private var emptyAnchor: EmptyAnchor?
     private var lastExact = false
     private var retryDelay: TimeInterval?
@@ -337,6 +403,8 @@ final class CaretResolver {
         let target: AXUIElement
         let point: CGPoint
         let container: CGRect
+        let caret: CGRect
+        var scrollCount: UInt32 = 0
         var obstruction: AXUIElement?
         var hidden = false
     }
@@ -376,6 +444,18 @@ final class CaretResolver {
         return editor != nil || textCandidate ? 0.25 : 1.2
     }
 
+    func scrollLayoutDelay() -> TimeInterval? {
+        guard let markerHit, markerHit.scrollCount != ax.scrollCount() else { return nil }
+        return 0.016
+    }
+
+    // Subscribe only after observing overflow. Keep the subscription during
+    // typing so each keystroke doesn't remove and reinstall two AX observers.
+    func scrollObservationTarget(previous: AXUIElement?) -> AXUIElement? {
+        guard let editor, markerHit != nil || previous == editor else { return nil }
+        return editor
+    }
+
     func focusWillChange(at time: TimeInterval, windowChanged: Bool = true) {
         // Record the event, not the end of the (possibly slow) AX query. A new
         // palette sample may already be waiting by the time the editor appears.
@@ -404,7 +484,9 @@ final class CaretResolver {
             (editor == nil && changed && incoming.rect != nil)
     }
 
-    func resolve(app: AXUIElement, available: Bool, now: TimeInterval) -> CGRect? {
+    func resolve(app: AXUIElement, available: Bool,
+                 clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) -> CGRect? {
+        let now = clock()
         needsSample = false
         textCandidate = false
         retryDelay = nil
@@ -426,11 +508,12 @@ final class CaretResolver {
             if changed || oldAnchor == nil { invalidateSamples(before: event ?? now) }
             focus = focused
             editor = current
+            parentGroup = nil
             clips = current.map(clippingElements) ?? []
             measuredHeight = nil
             previousFieldFrame = nil
             previousIndex = nil
-            correctedLine = false
+            lineCorrection = .none
         }
         guard available, let field else {
             invalidateSamples(before: now)
@@ -459,9 +542,23 @@ final class CaretResolver {
         let count = (values[4] as? NSNumber)?.intValue
         var insertion = insertionRect(field, selection: selected, other: otherSelection, count: count, box: box) {
             marker, caret in
-            guard stationary, field.role == kAXTextAreaRole, let box else { return true }
+            guard stationary, field.canHaveScrollingLines, let box else { return true }
             return self.markerVisible(marker, caret: caret, field: field.element, box: box,
                                       app: app, previous: previousHit)
+        }
+        // Loss of marker geometry does not prove that a previously obscured
+        // line scrolled back into view. IMK can still report the old position.
+        if case .collapsed(nil) = insertion, stationary, let previousHit, previousHit.hidden {
+            markerHit = previousHit
+            insertion = .none
+        }
+        // Chromium's first hit after a wheel tick may be stale in either
+        // direction. Consume the tick even if geometry is temporarily missing:
+        // unrelated layout events must not keep waking the idle timer.
+        if markerHit != nil {
+            let count = ax.scrollCount()
+            if let previousHit, previousHit.scrollCount != count { retryDelay = 0.032 }
+            markerHit?.scrollCount = count
         }
         if case .collapsed(nil) = insertion, wasExact, !changed, event == nil,
            field.role == kAXTextFieldRole, let selected, selected.length == 0, let box {
@@ -488,13 +585,27 @@ final class CaretResolver {
         case .none:
             invalidateSamples(before: now)
             return nil
-        case .exact(let rect):
+        case .exact(let rect), .insetFirstLine(let rect):
             if let event { invalidateSamples(before: event) }
+            let viewport = viewportBounds(in: box)
+            if case .insetFirstLine = insertion {
+                // Do not mistake a clipped first row for a cell's interior padding.
+                let visible = range(values[5])
+                guard let box, !clips.isEmpty, viewport.fullyContains(box),
+                      singleSelection(values[3], at: 0),
+                      visible.map({ $0.location == 0 && $0.length == 0 }) ?? true else {
+                    invalidateSamples(before: now)
+                    return nil
+                }
+            }
             // A known offscreen caret must never be replaced by an older visible sample.
-            guard viewportBounds(in: box).contains(rect) else {
+            guard viewport.contains(rect) else {
                 invalidateSamples(before: now)
                 return nil
             }
+            // A newline as the first keystroke has no adjacent glyph. Only
+            // remember this line convention after validating the entire field.
+            if case .insetFirstLine = insertion { lineCorrection = .insetFirstLine }
             lastExact = true
             return rect
         case .unverified(let raw):
@@ -503,14 +614,20 @@ final class CaretResolver {
             // measured convention unless IMK independently confirms one of
             // the two candidates at the same x and line height.
             let shifted = raw.offsetBy(dx: 0, dy: raw.height)
-            let fallback = correctedLine ? shifted : raw
             let viewport = viewportBounds(in: box)
-            guard viewport.contains(fallback) else {
+            // An empty field proved only the position of its first row. Use
+            // that weaker evidence solely for a trailing, glyphless insertion
+            // while both possible rows and the entire field remain visible.
+            let trailingInset = lineCorrection == .insetFirstLine && selected?.location == count &&
+                field.role == kAXTextFieldRole && field.subrole != kAXSearchFieldSubrole
+            let fallback = lineCorrection == .oneLine || trailingInset ? shifted : raw
+            guard viewport.contains(fallback),
+                  !trailingInset || (viewport.contains(raw) && box.map(viewport.fullyContains) == true) else {
                 invalidateSamples(before: now)
                 return nil
             }
             needsSample = true
-            guard let rect = supplemental(in: viewport, now: now),
+            guard let rect = supplemental(in: viewport, now: clock()),
                   abs(rect.midX - raw.midX) <= 2, abs(rect.height - raw.height) <= 1 else { return fallback }
             if abs(rect.minY - raw.minY) <= 1 { return raw }
             if abs(rect.minY - shifted.minY) <= 1 { return shifted }
@@ -536,7 +653,8 @@ final class CaretResolver {
             } else if oldAnchor != nil && emptyAnchor != oldAnchor {
                 invalidateSamples(before: now)
             }
-            guard let rect = supplemental(in: viewport, now: now) else { return estimate }
+            // A slow AX reply can cross the helper's expiry boundary.
+            guard let rect = supplemental(in: viewport, now: clock()) else { return estimate }
             // A fresh line box is stronger evidence than a delayed IMK sample
             // from the previous paragraph or scroll position.
             if let estimate, abs(rect.midY - estimate.midY) > estimate.height / 2 { return estimate }
@@ -561,6 +679,12 @@ final class CaretResolver {
         let element: AXUIElement
         let role: String?
         let subrole: String?
+
+        // A wrapping title may be a text field. Geometry and a verified
+        // marker must still demonstrate overflow before any hit checks.
+        var canHaveScrollingLines: Bool {
+            role == kAXTextAreaRole || (role == kAXTextFieldRole && subrole != kAXSearchFieldSubrole)
+        }
     }
 
     private static let eligibilityAttributes = [
@@ -604,6 +728,7 @@ final class CaretResolver {
 
     private enum Insertion {
         case exact(CGRect)
+        case insetFirstLine(CGRect)
         case unverified(CGRect)
         case collapsed(estimate: CGRect?)
         case none
@@ -663,17 +788,26 @@ final class CaretResolver {
     // this exact marker element. Chromium's first hit can lag a scroll.
     private func markerVisible(_ marker: AXTextMarker, caret: CGRect, field: AXUIElement, box: CGRect,
                                app: AXUIElement, previous: MarkerHit?) -> Bool {
-        guard let parentGroup, box.height > 2 * caret.height, let container = frame(parentGroup),
-              box.height > container.height + caret.height,
-              container.contains(CGPoint(x: caret.midX, y: caret.midY)),
-              let target = element(ax.parameter(field, "AXUIElementForTextMarker", marker)),
-              target != field, let line = frame(target), line.width >= 2, line.height > 0,
+        guard let parentGroup, box.height > 2 * caret.height else { return true }
+        func unresolved() -> Bool {
+            if let previous, previous.hidden, previous.caret == caret {
+                markerHit = previous
+                return false
+            }
+            return true
+        }
+        guard let container = frame(parentGroup) else { return unresolved() }
+        guard box.height > container.height + caret.height,
+              container.contains(CGPoint(x: caret.midX, y: caret.midY)) else { return true }
+        guard let target = element(ax.parameter(field, "AXUIElementForTextMarker", marker)),
+              let line = frame(target) else { return unresolved() }
+        guard target != field, line.width >= 2, line.height > 0,
               line.height < 2 * caret.height, caret.midY >= line.minY, caret.midY <= line.maxY,
-              caret.midX >= line.minX - 1, caret.midX <= line.maxX + 1 else { return true }
+              caret.midX >= line.minX - 1, caret.midX <= line.maxX + 1 else { return unresolved() }
         let point = CGPoint(x: min(line.maxX - 1, max(line.minX + 1, caret.midX)), y: line.midY)
         let hit = ax.hit(app, at: point)
         if hit == target {
-            markerHit = MarkerHit(target: target, point: point, container: container)
+            markerHit = MarkerHit(target: target, point: point, container: container, caret: caret)
             return true
         }
         guard var prior = previous, prior.target == target, prior.point == point,
@@ -707,11 +841,20 @@ final class CaretResolver {
                 if abs(box.midY - shifted.midY) <= 1 { return .exact(shifted) }
                 if abs(box.midY - caret.midY) <= 1 { return .exact(caret) }
             }
-            // An empty multiline editor has no adjacent glyph. Only correct a
-            // range whose bottom exactly meets the editor's first visible edge.
+            // An empty multiline editor has no adjacent glyph. The standard
+            // AppKit insertion range ends at the editor's first visible edge.
             if index == 0 && count == 0 && abs(box.minY - caret.maxY) <= 1 {
-                correctedLine = true
+                lineCorrection = .oneLine
                 return .exact(shifted)
+            }
+            // A wrapping text field can have an inset first line. Its empty
+            // range straddles the top edge but is centered outside the cell.
+            // Require space for two complete lines starting at that inset.
+            if info.role == kAXTextFieldRole, !singleLine, index == 0, count == 0,
+               caret.midY < box.minY - Viewport.tolerance, caret.maxY > box.minY,
+               caret.midX >= box.minX, caret.midX <= box.maxX,
+               shifted.maxY + caret.height <= box.maxY {
+                return .insetFirstLine(shifted)
             }
         }
         guard let count, index <= count, count > 0 else { return .exact(caret) }
@@ -726,11 +869,11 @@ final class CaretResolver {
                   glyph.height > 0, glyph.width > 0,
                   min(abs(glyph.minX - caret.midX), abs(glyph.maxX - caret.midX)) <= 1 else { continue }
             if abs(glyph.minY - caret.minY) <= 1 {
-                correctedLine = false
+                lineCorrection = .none
                 return .exact(caret)
             }
             if abs(glyph.minY - shifted.minY) <= 1 {
-                correctedLine = true
+                lineCorrection = .oneLine
                 return .exact(shifted)
             }
         }
@@ -760,7 +903,6 @@ final class CaretResolver {
 
     private func clippingElements(_ field: AXUIElement) -> [AXUIElement] {
         var result: [AXUIElement] = []
-        parentGroup = nil
         var node = field
         for _ in 0..<24 {
             guard let parent = element(ax.attribute(node, kAXParentAttribute)), parent != node else { break }
@@ -777,6 +919,7 @@ final class CaretResolver {
     }
 
     private struct Viewport {
+        static let tolerance: CGFloat = 1
         var frame = CGRect.infinite
         var complete = true
         var frames: [CGRect] = []
@@ -785,11 +928,16 @@ final class CaretResolver {
             guard let clip else { complete = false; return }
             guard clip.width > 0, clip.height > 0 else { frame = .null; return }
             if record { frames.append(clip) }
-            frame = frame.intersection(clip.insetBy(dx: -1, dy: -1))
+            frame = frame.intersection(clip.insetBy(dx: -Self.tolerance, dy: -Self.tolerance))
         }
 
         func contains(_ caret: CGRect) -> Bool {
             frame.contains(CGPoint(x: caret.midX, y: caret.midY))
+        }
+
+        func fullyContains(_ box: CGRect) -> Bool {
+            // Undo the one-point tolerance used for measured caret centers.
+            complete && !frame.isNull && frame.insetBy(dx: Self.tolerance, dy: Self.tolerance).contains(box)
         }
     }
 

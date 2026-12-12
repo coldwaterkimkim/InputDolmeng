@@ -67,20 +67,105 @@ if INPUT_AWARENESS_SIGN_IDENTITY=- ./checkout/sign_local_app.sh runner >sign.log
   print -u2 'Unexpected ad-hoc signing success.'; exit 1
 fi
 grep -q 'Apple signing team is required' sign.log
-print 'PASS missing inputs and signing preflight'
+cp -R embedded/InputDolmengCaretHelper.app unrelated.app
+/usr/bin/codesign --force --timestamp=none --sign - unrelated.app
+cp unrelated.app/Contents/MacOS/TestPeer original-peer
+if ./checkout/sign_local_app.sh unrelated.app >sign.log 2>&1; then exit 1; fi
+grep -q 'Unrecognized bundle identifier' sign.log
+cmp original-peer unrelated.app/Contents/MacOS/TestPeer
+print 'PASS missing inputs, signing preflight and preservation of unrelated signatures'
+
+# Simulate an interrupted helper publication both with and without another
+# build taking the destination. The backup belongs to this build alone.
+sed -n '/^published=false$/,/^trap cleanup_stage EXIT$/p' checkout/build_caret_helper.sh > recover.zsh
+for situation in empty occupied; do
+  stage="$tmp/$situation/stage"
+  output="$tmp/$situation/output.app"
+  mkdir -p "$stage/previous.app"
+  echo old > "$stage/previous.app/version"
+  if [[ "$situation" == occupied ]]; then
+    mkdir "$output"
+    echo other > "$output/version"
+  fi
+  (source recover.zsh; exit 1) >recover.log 2>&1 || true
+  if [[ "$situation" == occupied ]]; then
+    [[ "$(<"$output/version")" == other && "$(<"$stage/previous.app/version")" == old ]]
+    grep -q 'Previous helper retained' recover.log
+  else
+    [[ "$(<"$output/version")" == old && ! -e "$stage" ]]
+  fi
+done
+print 'PASS interrupted helper build restores the previous app or keeps it beside a changed destination'
+
+# Exercise the metadata reader in isolation.
+sed -n '/^zmodload zsh\/stat$/,/^}$/p' checkout/dev.sh > watcher.zsh
+(
+  root="$tmp/checkout"
+  source "$tmp/watcher.zsh"
+  source_stamp
+  initial="$REPLY"
+  file="$root/InputAwareness/Monitoring/Probe.swift"
+  printf old > "$file"
+  source_stamp
+  first="$REPLY"
+  printf new > "$file"
+  source_stamp
+  [[ "$first" != "$initial" && "$REPLY" != "$first" ]]
+  mv "$file" "$tmp/omitted-probe.swift"
+  source_stamp
+  [[ "$REPLY" == "$initial" ]]
+)
+print 'PASS watcher detects added, same-size rewritten and removed inputs'
+
+# Simulate a compile failure during the first save and another save between
+# compilation and signing. Keep the real pre-publication gate, without AppKit.
+sed -i '' -e 's/^while true; do$/for pass in 1 2 3 4; do/' -e '/^  sleep 1 || break$/d' checkout/dev.sh
+grep -q '^for pass in ' checkout/dev.sh
+echo first > checkout/InputAwareness/watch.swift
+cat > checkout/run_local.sh <<'WATCH'
+#!/bin/zsh
+set -eu
+root="${0:A:h}"
+source_file="$root/InputAwareness/watch.swift"
+version="$(<"$source_file")"
+case "$version" in
+  first) echo second > "$source_file"; exit 1 ;;
+  second) echo final > "$source_file" ;;
+esac
+WATCH
+sed -n '/^if .*INPUT_AWARENESS_WATCH_STAMP/,/^fi$/p' "$root/run_local.sh" >> checkout/run_local.sh
+echo 'echo "$version" >> "$root/published"' >> checkout/run_local.sh
+./checkout/dev.sh --watch >watch.log 2>&1
+grep -q 'Sources changed' watch.log
+[[ "$(<checkout/published)" == final ]]
+print 'PASS watcher survives first failure and publishes only the final save'
 
 # Run the actual publication transaction with disposable directories and stub
 # applications. The harness cannot communicate with Launch Services.
 mkdir deploy
-sed -n '/^import AppKit$/,/^SWIFT$/p' "$root/run_local.sh" | sed '1s/import AppKit/import Foundation/;$d' > deploy/main.swift
-if grep -q '^import AppKit' deploy/main.swift; then exit 1; fi
+sed -n '/^import AppKit$/,/^SWIFT$/p' "$root/run_local.sh" | sed \
+  -e '1s/import AppKit/import Foundation/' \
+  -e 's|FileManager.default.temporaryDirectory|URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)|g' \
+  -e '$d' > deploy/main.swift
+if grep -Eq '^import AppKit|FileManager.default.temporaryDirectory' deploy/main.swift; then exit 1; fi
 /usr/bin/xcrun swiftc deploy/main.swift "$tests/Deployment.swift" -o deploy/verify
-for scenario in other rollback success; do
+/usr/bin/codesign --force --timestamp=none --sign "$identity" -i org.example.InputDolmengTests.Deploy deploy/verify
+for scenario in other moved rollback early-exit changed moved-before-rollback success hold contention; do
   candidate="$tmp/deploy/$scenario/stage/test.app"
   previous="$tmp/deploy/$scenario/test.app"
   mkdir -p "$candidate" "$previous"
   printf new > "$candidate/version"
   printf old > "$previous/version"
+  if [[ "$scenario" == hold ]]; then
+    deploy/verify "$candidate" "$previous" "$(/usr/bin/stat -f '%d:%i' "$previous")" hold >hold.log 2>&1 &
+    held_pid=$!
+    for attempt in {1..120}; do
+      [[ -f "$tmp/deploy/hold/ready" ]] && break
+      sleep 0.02
+    done
+    [[ -f "$tmp/deploy/hold/ready" ]]
+    continue
+  fi
   result=0
   deploy/verify "$candidate" "$previous" "$(/usr/bin/stat -f '%d:%i' "$previous")" "$scenario" >scenario.log 2>&1 || result=$?
   case "$scenario" in
@@ -88,13 +173,27 @@ for scenario in other rollback success; do
       [[ $result == 1 && "$(<"$previous/version")" == old ]]
       grep -q 'another location' scenario.log
       if grep -q 'requested quit' scenario.log; then exit 1; fi ;;
-    rollback)
+    moved)
+      [[ $result == 1 && "$(<"$previous/version")" == other && "$(<"$previous.original/version")" == old ]]
+      grep -q 'changed during verification' scenario.log
+      if grep -q 'requested quit' scenario.log; then exit 1; fi ;;
+    rollback|early-exit)
       [[ $result == 1 && "$(<"$previous/version")" == old ]]
       grep -q 'opened old' scenario.log ;;
+    changed|moved-before-rollback)
+      [[ $result == 1 && "$(<"$previous/version")" == other && "$(<"$candidate/version")" == old ]]
+      [[ -f "${candidate:h}/keep" ]]
+      continue ;;
+    contention)
+      touch "$tmp/deploy/hold/release"
+      wait "$held_pid"
+      [[ $result == 1 && "$(<"$previous/version")" == old ]]
+      grep -q 'update is in progress' scenario.log
+      if grep -q 'requested quit' scenario.log; then exit 1; fi ;;
     success)
       [[ $result == 0 && "$(<"$previous/version")" == new ]]
       grep -q 'opened new' scenario.log ;;
   esac
   [[ ! -e "${candidate:h}/keep" ]]
 done
-print 'PASS other copy untouched, atomic host replacement, rollback and relaunch'
+print 'PASS concurrent launch exclusion, other copy untouched, early exit, backup preservation and relaunch'

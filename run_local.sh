@@ -83,6 +83,16 @@ if [[ -e "$destination" || -L "$destination" ]]; then
     -R="anchor apple generic and certificate leaf[subject.OU] = \"$team\" and identifier \"com.codex.InputAwareness.local\"" "$destination"
 fi
 
+# Host and helper are compiled in separate steps. Discard an intervening
+# save before asking the running app to quit. The watcher retries the latest set.
+if [[ -n "${INPUT_AWARENESS_WATCH_STAMP:-}" ]]; then
+  current="$("$root/dev.sh" --source-stamp)" || current=''
+  if [[ "$current" != "$INPUT_AWARENESS_WATCH_STAMP" ]]; then
+    print -u2 'Sources changed during the build. Skipping this update.'
+    exit 75
+  fi
+fi
+
 # Narrow the quit request to the verified destination and its exact executable.
 # Swap on the same volume so the prior app stays intact until launch succeeds.
 /usr/bin/xcrun swift - "$bundle" "$destination" "$previous" <<'SWIFT'
@@ -96,6 +106,16 @@ func failure(_ message: String) -> Never {
     FileHandle.standardError.write(Data((message + "\n").utf8))
     exit(1)
 }
+// A second checkout can otherwise pass the same running-app check while
+// the first is between quit and launch. The kernel releases the lock on exit.
+let lockFile = FileManager.default.temporaryDirectory.appendingPathComponent("InputDolmeng-\(getuid()).launch.lock")
+let launchLock = open(lockFile.path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o600)
+var lockInfo = stat()
+guard launchLock >= 0, fstat(launchLock, &lockInfo) == 0, lockInfo.st_uid == geteuid(),
+      (lockInfo.st_mode & S_IFMT) == S_IFREG else { failure("Cannot acquire the local app launch lock.") }
+guard flock(launchLock, LOCK_EX | LOCK_NB) == 0 else {
+    failure("Another InputDolmeng update is in progress. Retry after it finishes.")
+}
 let identifier = "com.codex.InputAwareness.local"
 let executable = target.appendingPathComponent("Contents/MacOS/InputAwareness")
 func exactTarget(_ app: NSRunningApplication) -> Bool {
@@ -105,30 +125,39 @@ func exactTarget(_ app: NSRunningApplication) -> Bool {
 func activeApps() -> [NSRunningApplication] {
     NSRunningApplication.runningApplications(withBundleIdentifier: identifier).filter { !$0.isTerminated }
 }
-func checkDestination() {
+func directoryStamp(_ url: URL) -> String? {
     var info = stat()
-    let result = lstat(target.path, &info)
-    if result == 0 {
-        guard (info.st_mode & S_IFMT) == S_IFDIR, "\(info.st_dev):\(info.st_ino)" == CommandLine.arguments[3] else {
-            failure("The destination changed during verification. Retry the build.")
-        }
-    } else if errno != ENOENT || !CommandLine.arguments[3].isEmpty {
-        failure("The verified destination is no longer available.")
+    if lstat(url.path, &info) != 0 { return errno == ENOENT ? "" : nil }
+    guard (info.st_mode & S_IFMT) == S_IFDIR else { return nil }
+    return "\(info.st_dev):\(info.st_ino)"
+}
+guard let buildStamp = directoryStamp(candidate), !buildStamp.isEmpty else { failure("Missing staged build.") }
+func checkDestination() {
+    guard directoryStamp(target) == CommandLine.arguments[3], directoryStamp(candidate) == buildStamp else {
+        failure("The destination or staged build changed during verification. Retry the build.")
     }
 }
 func launch(_ completion: @escaping (String?) -> Void) {
     let config = NSWorkspace.OpenConfiguration()
     config.createsNewApplicationInstance = true
     NSWorkspace.shared.openApplication(at: target, configuration: config) { app, error in
-        if let app, !app.isTerminated, exactTarget(app), error == nil {
-            completion(nil)
-        } else {
+        guard let app, !app.isTerminated, exactTarget(app), error == nil else {
             completion(error?.localizedDescription ?? "Launch Services did not open the requested build.")
+            return
+        }
+        // Launch Services can return a process before startup has finished.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            completion(app.isTerminated ? "The app quit during startup." : nil)
         }
     }
 }
 let replacing = !CommandLine.arguments[3].isEmpty
-checkDestination()
+func checkPublishedBuild() {
+    guard directoryStamp(target) == buildStamp,
+          !replacing || directoryStamp(candidate) == CommandLine.arguments[3] else {
+        failure("The destination or backup changed during launch. Both were left untouched.")
+    }
+}
 let apps = activeApps()
 if let other = apps.first(where: { !exactTarget($0) }) {
     failure("InputDolmeng is running at another location (\(other.bundleURL?.path ?? "unknown")). Quit that copy or use --target with its exact path. No app was stopped.")
@@ -136,12 +165,14 @@ if let other = apps.first(where: { !exactTarget($0) }) {
 guard replacing || apps.isEmpty else { failure("The running target has moved. Quit it and retry.") }
 func recover(_ error: String) -> Never {
     guard !apps.isEmpty, activeApps().isEmpty else { failure(error) }
+    checkDestination()
     launch { issue in
         if let issue { failure(error + " The previous build could not restart: " + issue) }
         failure(error + " Restarted the previous build.")
     }
     dispatchMain()
 }
+checkDestination()
 for app in apps where !app.terminate() { failure("The previous build refused to quit.") }
 let deadline = Date(timeIntervalSinceNow: 5)
 while apps.contains(where: { !$0.isTerminated }) && Date() < deadline {
@@ -157,10 +188,15 @@ guard renamex_np(candidate.path, target.path, UInt32(replacing ? RENAME_SWAP : R
     if replacing { try? FileManager.default.removeItem(at: keep) }
     recover("Could not publish the signed build.")
 }
+checkPublishedBuild()
 launch { error in
+    // Enumerating processes can race another updater. Recheck both paths
+    // after the lookup, before the swap, and before releasing the backup.
+    if let error, !replacing || !activeApps().isEmpty { failure(error) }
+    checkPublishedBuild()
     if let error {
-        guard replacing, activeApps().isEmpty,
-              renamex_np(candidate.path, target.path, UInt32(RENAME_SWAP)) == 0 else { failure(error) }
+        guard renamex_np(candidate.path, target.path, UInt32(RENAME_SWAP)) == 0 else { failure(error) }
+        checkDestination()
         try? FileManager.default.removeItem(at: keep)
         if !apps.isEmpty {
             launch { issue in

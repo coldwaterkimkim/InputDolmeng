@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 
 private final class DisplayLayoutWindow: NSWindow {
     override var canBecomeKey: Bool { true }
@@ -15,6 +16,7 @@ private final class DisplayIndicatorTokenView: NSView {
     var indicatorID: String = ""
     var onDragChanged: ((String, CGPoint) -> Void)?
     var onDragEnded: ((String, CGPoint) -> Void)?
+    var onNudge: ((String, CGPoint) -> Void)?
 
     private let numberLabel = NSTextField(labelWithString: "")
     private var dragOffset = CGPoint.zero
@@ -28,6 +30,10 @@ private final class DisplayIndicatorTokenView: NSView {
         layer?.borderWidth = 2
         layer?.borderColor = NSColor.controlAccentColor.cgColor
         layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.9).cgColor
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        setAccessibilityHelp("선택한 뒤 방향키로 1pt, Shift와 방향키로 10pt씩 옮겨.")
+        numberLabel.setAccessibilityElement(false)
 
         numberLabel.alignment = .center
         numberLabel.font = .systemFont(ofSize: 11, weight: .bold)
@@ -45,8 +51,48 @@ private final class DisplayIndicatorTokenView: NSView {
         nil
     }
 
-    func configure(index: Int) {
-        numberLabel.stringValue = "\(index)"
+    func configure(index: Int, origin: CGPoint) {
+        if numberLabel.stringValue != "\(index)" {
+            numberLabel.stringValue = "\(index)"
+            setAccessibilityLabel("표시기 \(index)")
+        }
+        setAccessibilityValue("X \(Int(origin.x.rounded())), Y \(Int(origin.y.rounded()))")
+    }
+
+    override var acceptsFirstResponder: Bool { true }
+
+    override func accessibilityPerformPress() -> Bool {
+        window?.makeFirstResponder(self) == true
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        guard super.becomeFirstResponder() else { return false }
+        layer?.borderWidth = 4
+        return true
+    }
+
+    override func resignFirstResponder() -> Bool {
+        guard super.resignFirstResponder() else { return false }
+        layer?.borderWidth = 2
+        return true
+    }
+
+    override func keyDown(with event: NSEvent) {
+        guard event.modifierFlags.intersection([.command, .control, .option]).isEmpty else {
+            super.keyDown(with: event)
+            return
+        }
+        let step: CGFloat = event.modifierFlags.contains(.shift) ? 10 : 1
+        switch Int(event.keyCode) {
+        case kVK_LeftArrow: onNudge?(indicatorID, CGPoint(x: -step, y: 0))
+        case kVK_RightArrow: onNudge?(indicatorID, CGPoint(x: step, y: 0))
+        case kVK_DownArrow: onNudge?(indicatorID, CGPoint(x: 0, y: -step))
+        case kVK_UpArrow: onNudge?(indicatorID, CGPoint(x: 0, y: step))
+        case kVK_Tab:
+            if event.modifierFlags.contains(.shift) { window?.selectPreviousKeyView(self) }
+            else { window?.selectNextKeyView(self) }
+        default: super.keyDown(with: event)
+        }
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
@@ -60,6 +106,7 @@ private final class DisplayIndicatorTokenView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         guard let superview else { return }
+        window?.makeFirstResponder(self)
         let location = superview.convert(event.locationInWindow, from: nil)
         dragStart = location
         didDrag = false
@@ -105,10 +152,6 @@ final class DisplayIndicatorLayoutWindowController: NSWindowController, NSWindow
     private let closeButton = NSButton(title: "Done", target: nil, action: nil)
     private var tokenViews: [String: DisplayIndicatorTokenView] = [:]
     private var previewScale: CGFloat = 1
-
-    convenience init(targetScreen: NSScreen, currentSnapshotProvider: @escaping () -> InputSourceSnapshot) {
-        self.init(targetScreenFrame: targetScreen.frame, settingsStore: .shared, currentSnapshotProvider: currentSnapshotProvider)
-    }
 
     init(targetScreenFrame: CGRect, settingsStore: SettingsStore, currentSnapshotProvider: @escaping () -> InputSourceSnapshot) {
         self.targetScreenFrame = targetScreenFrame
@@ -178,6 +221,7 @@ final class DisplayIndicatorLayoutWindowController: NSWindowController, NSWindow
         infoLabel.textColor = .secondaryLabelColor
         infoLabel.maximumNumberOfLines = 2
         infoLabel.preferredMaxLayoutWidth = previewSize.width
+        infoLabel.stringValue = "원을 끌거나 선택한 뒤 방향키로 1pt, Shift와 방향키로 10pt씩 옮겨. 바로 저장돼."
 
         previewCanvas.wantsLayer = true
         previewCanvas.layer?.cornerRadius = 12
@@ -189,6 +233,7 @@ final class DisplayIndicatorLayoutWindowController: NSWindowController, NSWindow
         previewCanvas.heightAnchor.constraint(equalToConstant: previewSize.height).isActive = true
 
         closeButton.bezelStyle = .rounded
+        closeButton.keyEquivalent = "\r"
         closeButton.target = self
         closeButton.action = #selector(handleClose)
 
@@ -229,14 +274,13 @@ final class DisplayIndicatorLayoutWindowController: NSWindowController, NSWindow
         previewScale = previewCanvas.bounds.width / max(targetScreenFrame.width, 1)
         let indicators = settings.global.displayIndicators
 
-        infoLabel.stringValue = "현재 마우스가 올라가 있는 디스플레이 기준 배치창이야. 원을 끌어서 위치를 바꾸면 바로 저장돼."
         syncTokenViews(indicators: indicators)
 
         let metrics = currentLayoutMetrics()
         for (index, indicator) in indicators.enumerated() {
             guard let tokenView = tokenViews[indicator.id] else { continue }
-            tokenView.configure(index: index + 1)
             let previewOrigin = logicalPreviewOrigin(for: indicator, indicatorSize: metrics.indicatorSize)
+            tokenView.configure(index: index + 1, origin: CGPoint(x: previewOrigin.x / previewScale, y: previewOrigin.y / previewScale))
             let tokenFrame = visualTokenFrame(
                 fromLogicalPreviewOrigin: previewOrigin,
                 scaledIndicatorSize: metrics.scaledIndicatorSize,
@@ -264,6 +308,13 @@ final class DisplayIndicatorLayoutWindowController: NSWindowController, NSWindow
             tokenView.onDragEnded = { [weak self] indicatorID, center in
                 self?.updateIndicator(indicatorID: indicatorID, previewCenter: center)
                 self?.settingsStore.flushPendingChanges()
+            }
+            tokenView.onNudge = { [weak self, weak tokenView] indicatorID, delta in
+                guard let self, let tokenView else { return }
+                let center = CGPoint(x: tokenView.frame.midX + delta.x * self.previewScale,
+                                     y: tokenView.frame.midY + delta.y * self.previewScale)
+                self.updateIndicator(indicatorID: indicatorID, previewCenter: center)
+                self.settingsStore.flushPendingChanges()
             }
             previewCanvas.addSubview(tokenView)
             tokenViews[indicator.id] = tokenView
