@@ -256,6 +256,11 @@ struct GeneratedIndicatorBadgeSettings: Codable, Equatable {
     }
 }
 
+enum IndicatorPlacementMode: String, Codable {
+    case fixed
+    case followCaret
+}
+
 enum DisplayIndicatorEdgeAnchor: String, Codable, CaseIterable {
     case topLeft
     case topCenter
@@ -292,6 +297,17 @@ struct DisplayIndicatorPlacement: Codable, Equatable {
     var referenceScreenWidth: Double?
     var referenceScreenHeight: Double?
     var edgeAnchor: DisplayIndicatorEdgeAnchor?
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        originX = try container.decode(Double.self, forKey: .originX)
+        originY = try container.decode(Double.self, forKey: .originY)
+        referenceScreenWidth = try container.decodeIfPresent(Double.self, forKey: .referenceScreenWidth)
+        referenceScreenHeight = try container.decodeIfPresent(Double.self, forKey: .referenceScreenHeight)
+        edgeAnchor = try container.decodeIfPresent(String.self, forKey: .edgeAnchor)
+            .flatMap(DisplayIndicatorEdgeAnchor.init(rawValue:))
+    }
 
     init(
         id: String = UUID().uuidString,
@@ -619,6 +635,7 @@ struct GlobalIndicatorSettings: Codable, Equatable {
     var dockIndicatorOriginX: Double
     var dockIndicatorOriginY: Double
     var dockIndicatorIdleSeconds: Double
+    var placementMode: IndicatorPlacementMode
     var displayIndicators: [DisplayIndicatorPlacement]
     var style: IndicatorStyle
     var customImagePath: String?
@@ -636,6 +653,7 @@ struct GlobalIndicatorSettings: Codable, Equatable {
         case dockIndicatorOriginX
         case dockIndicatorOriginY
         case dockIndicatorIdleSeconds
+        case placementMode
         case displayIndicators
         case style
         case customImagePath
@@ -654,6 +672,7 @@ struct GlobalIndicatorSettings: Codable, Equatable {
         dockIndicatorOriginX: Double,
         dockIndicatorOriginY: Double,
         dockIndicatorIdleSeconds: Double,
+        placementMode: IndicatorPlacementMode,
         displayIndicators: [DisplayIndicatorPlacement],
         style: IndicatorStyle,
         customImagePath: String?,
@@ -670,6 +689,7 @@ struct GlobalIndicatorSettings: Codable, Equatable {
         self.dockIndicatorOriginX = dockIndicatorOriginX
         self.dockIndicatorOriginY = dockIndicatorOriginY
         self.dockIndicatorIdleSeconds = dockIndicatorIdleSeconds
+        self.placementMode = placementMode
         self.displayIndicators = displayIndicators
         self.style = style
         self.customImagePath = customImagePath
@@ -692,14 +712,19 @@ struct GlobalIndicatorSettings: Codable, Equatable {
         dockIndicatorOriginX = try container.decodeIfPresent(Double.self, forKey: .dockIndicatorOriginX) ?? 0
         dockIndicatorOriginY = try container.decodeIfPresent(Double.self, forKey: .dockIndicatorOriginY) ?? 0
         dockIndicatorIdleSeconds = try container.decodeIfPresent(Double.self, forKey: .dockIndicatorIdleSeconds) ?? 5
+        // The retired pointer mode and settings predating this field open in Fixed.
+        let savedPlacement = try container.decodeIfPresent(String.self, forKey: .placementMode)
+        placementMode = savedPlacement.flatMap(IndicatorPlacementMode.init(rawValue:)) ?? .fixed
         displayIndicators = try container.decodeIfPresent([DisplayIndicatorPlacement].self, forKey: .displayIndicators)
             ?? [DisplayIndicatorPlacement(originX: dockIndicatorOriginX, originY: dockIndicatorOriginY)]
-        style = try container.decode(IndicatorStyle.self, forKey: .style)
+        style = try container.decodeIfPresent(String.self, forKey: .style)
+            .flatMap(IndicatorStyle.init(rawValue:)) ?? .ring
         customImagePath = try container.decodeIfPresent(String.self, forKey: .customImagePath)
         size = try container.decode(Double.self, forKey: .size)
         opacity = try container.decode(Double.self, forKey: .opacity)
         colors = try container.decode(SourceColorPalette.self, forKey: .colors)
-        compatibilityMode = try container.decodeIfPresent(OverlayCompatibilityMode.self, forKey: .compatibilityMode) ?? .safe
+        compatibilityMode = try container.decodeIfPresent(String.self, forKey: .compatibilityMode)
+            .flatMap(OverlayCompatibilityMode.init(rawValue:)) ?? .safe
     }
 }
 
@@ -712,6 +737,26 @@ struct SourceIndicatorOverride: Codable, Equatable {
     var size: Double?
     var opacity: Double?
     var color: IndicatorColor?
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        // Older versions kept dormant overrides. They must inherit the global
+        // appearance when migrated to the independent per-language model.
+        if try container.decodeIfPresent(Bool.self, forKey: .isOverrideEnabled) == false {
+            self.init()
+            return
+        }
+        self.init(
+            isOverrideEnabled: true,
+            isEnabled: try container.decodeIfPresent(Bool.self, forKey: .isEnabled),
+            style: try container.decodeIfPresent(String.self, forKey: .style).flatMap(IndicatorStyle.init(rawValue:)),
+            customImagePath: try container.decodeIfPresent(String.self, forKey: .customImagePath),
+            generatedBadge: try container.decodeIfPresent(GeneratedIndicatorBadgeSettings.self, forKey: .generatedBadge),
+            size: try container.decodeIfPresent(Double.self, forKey: .size),
+            opacity: try container.decodeIfPresent(Double.self, forKey: .opacity),
+            color: try container.decodeIfPresent(IndicatorColor.self, forKey: .color)
+        )
+    }
 
     init(
         isOverrideEnabled: Bool = false,
@@ -785,7 +830,7 @@ struct ResolvedIndicatorSettings: Equatable {
     let compatibilityMode: OverlayCompatibilityMode
 
     var shouldDisplay: Bool {
-        masterEnabled && sourceEnabled && style != .none
+        masterEnabled && sourceEnabled && style != .none && opacity > 0
     }
 
     var debugSummary: String {
@@ -821,6 +866,7 @@ struct AppSettings: Codable, Equatable {
             dockIndicatorOriginX: 0,
             dockIndicatorOriginY: 0,
             dockIndicatorIdleSeconds: 5,
+            placementMode: .fixed,
             displayIndicators: [DisplayIndicatorPlacement.defaultBottomLeft()],
             style: .ring,
             customImagePath: nil,
@@ -948,9 +994,15 @@ struct AppSettings: Codable, Equatable {
             ? [DisplayIndicatorPlacement(originX: legacyOriginX, originY: legacyOriginY)]
             : indicators
 
+        var seen = Set<String>()
         return sourceIndicators.map { indicator in
-            DisplayIndicatorPlacement(
-                id: indicator.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? UUID().uuidString : indicator.id,
+            var id = indicator.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            if id.isEmpty || !seen.insert(id).inserted {
+                id = UUID().uuidString
+                seen.insert(id)
+            }
+            return DisplayIndicatorPlacement(
+                id: id,
                 originX: indicator.originX < 0 ? indicator.originX : normalizedDockIndicatorOrigin(indicator.originX),
                 originY: indicator.originY < 0 ? indicator.originY : normalizedDockIndicatorOrigin(indicator.originY),
                 referenceScreenWidth: normalizedReferenceScreenLength(indicator.referenceScreenWidth),

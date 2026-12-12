@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A10018 /* AppIcon.icns in Resources */ = {isa = PBXBuildFile; fileRef = B10020 /* AppIcon.icns */; };
 			A10001 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10001 /* main.swift */; };
 			A10002 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10002 /* AppDelegate.swift */; };
 		A10003 /* StatusItemController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10003 /* StatusItemController.swift */; };
@@ -14,6 +15,9 @@
 		A10013 /* DisplayIndicatorLayoutWindowController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10015 /* DisplayIndicatorLayoutWindowController.swift */; };
 		A10004 /* InputSourceMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10004 /* InputSourceMonitor.swift */; };
 		A10005 /* UserActivityMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10005 /* UserActivityMonitor.swift */; };
+		A10015 /* CaretMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10017 /* CaretMonitor.swift */; };
+		A10016 /* CaretHelperBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10018 /* CaretHelperBridge.swift */; };
+		A10017 /* CaretTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10019 /* CaretTransport.swift */; };
 		A10006 /* OverlayPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10006 /* OverlayPanel.swift */; };
 		A10007 /* HaloView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10007 /* HaloView.swift */; };
 		A10008 /* OverlayCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10008 /* OverlayCoordinator.swift */; };
@@ -23,6 +27,7 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		B10020 /* AppIcon.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = Resources/AppIcon.icns; sourceTree = "<group>"; };
 			B10001 /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
 			B10002 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 			B10003 /* StatusItemController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusItemController.swift; sourceTree = "<group>"; };
@@ -30,6 +35,9 @@
 			B10015 /* DisplayIndicatorLayoutWindowController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DisplayIndicatorLayoutWindowController.swift; sourceTree = "<group>"; };
 			B10004 /* InputSourceMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InputSourceMonitor.swift; sourceTree = "<group>"; };
 		B10005 /* UserActivityMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UserActivityMonitor.swift; sourceTree = "<group>"; };
+		B10017 /* CaretMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaretMonitor.swift; sourceTree = "<group>"; };
+		B10018 /* CaretHelperBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaretHelperBridge.swift; sourceTree = "<group>"; };
+		B10019 /* CaretTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaretTransport.swift; sourceTree = "<group>"; };
 		B10006 /* OverlayPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OverlayPanel.swift; sourceTree = "<group>"; };
 		B10007 /* HaloView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HaloView.swift; sourceTree = "<group>"; };
 		B10008 /* OverlayCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OverlayCoordinator.swift; sourceTree = "<group>"; };
@@ -56,6 +64,7 @@
 			isa = PBXGroup;
 			children = (
 				D10001 /* InputAwareness */,
+				D10006 /* InputAwarenessCaretHelper */,
 				D10099 /* Products */,
 				B10010 /* README.md */,
 			);
@@ -68,6 +77,7 @@
 				D10003 /* Monitoring */,
 				D10004 /* Overlay */,
 				D10005 /* Support */,
+				B10020 /* AppIcon.icns */,
 				B10009 /* Info.plist */,
 			);
 			path = InputAwareness;
@@ -90,6 +100,8 @@
 			children = (
 				B10004 /* InputSourceMonitor.swift */,
 				B10005 /* UserActivityMonitor.swift */,
+				B10017 /* CaretMonitor.swift */,
+				B10018 /* CaretHelperBridge.swift */,
 			);
 			path = Monitoring;
 			sourceTree = "<group>";
@@ -114,6 +126,14 @@
 			path = Support;
 			sourceTree = "<group>";
 		};
+		D10006 /* InputAwarenessCaretHelper */ = {
+			isa = PBXGroup;
+			children = (
+				B10019 /* CaretTransport.swift */,
+			);
+			path = InputAwarenessCaretHelper;
+			sourceTree = "<group>";
+		};
 		D10099 /* Products */ = {
 			isa = PBXGroup;
 			children = (
@@ -132,6 +152,7 @@
 				E10002 /* Sources */,
 				C10001 /* Frameworks */,
 				E10003 /* Resources */,
+				E10004 /* Package Caret Helper */,
 			);
 			buildRules = (
 			);
@@ -180,10 +201,37 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A10018 /* AppIcon.icns in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		E10004 /* Package Caret Helper */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			inputPaths = (
+				"$(SRCROOT)/build_caret_helper.sh",
+				"$(SRCROOT)/sign_local_app.sh",
+				"$(SRCROOT)/InputAwarenessCaretHelper/main.swift",
+				"$(SRCROOT)/InputAwarenessCaretHelper/CaretTransport.swift",
+				"$(SRCROOT)/InputAwarenessCaretHelper/Info.plist",
+				"$(SRCROOT)/InputAwareness/Resources/AppIcon.icns",
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/AppIcon.icns",
+				"$(TARGET_BUILD_DIR)/$(EXECUTABLE_PATH)",
+				"$(TARGET_BUILD_DIR)/$(INFOPLIST_PATH)",
+			);
+			name = "Package Caret Helper";
+			outputPaths = (
+				"$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Library/Input Methods/InputDolmengCaretHelper.app",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\nbundle=\"$TARGET_BUILD_DIR/$WRAPPER_NAME\"\n\"$SRCROOT/build_caret_helper.sh\" \"$bundle/Contents/Library/Input Methods/InputDolmengCaretHelper.app\"\nif [ \"${CODE_SIGNING_ALLOWED:-NO}\" != YES ]; then\n  \"$SRCROOT/sign_local_app.sh\" \"$bundle\"\nfi";
+		};
+/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		E10002 /* Sources */ = {
@@ -197,6 +245,9 @@
 					A10013 /* DisplayIndicatorLayoutWindowController.swift in Sources */,
 					A10004 /* InputSourceMonitor.swift in Sources */,
 					A10005 /* UserActivityMonitor.swift in Sources */,
+					A10015 /* CaretMonitor.swift in Sources */,
+					A10016 /* CaretHelperBridge.swift in Sources */,
+					A10017 /* CaretTransport.swift in Sources */,
 						A10006 /* OverlayPanel.swift in Sources */,
 						A10007 /* HaloView.swift in Sources */,
 						A10008 /* OverlayCoordinator.swift in Sources */,
@@ -259,7 +310,7 @@
 				CODE_SIGNING_ALLOWED = NO;
 				CODE_SIGNING_REQUIRED = NO;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = InputAwareness/Info.plist;
@@ -267,7 +318,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.1.0;
+				MARKETING_VERSION = 0.2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.codex.InputAwareness;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 5.0;
@@ -281,7 +332,7 @@
 				CODE_SIGNING_ALLOWED = NO;
 				CODE_SIGNING_REQUIRED = NO;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = InputAwareness/Info.plist;
@@ -289,7 +340,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.1.0;
+				MARKETING_VERSION = 0.2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.codex.InputAwareness;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 5.0;

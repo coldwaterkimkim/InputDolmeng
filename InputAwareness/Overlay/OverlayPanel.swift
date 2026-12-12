@@ -32,7 +32,7 @@ final class OverlayPanel: NSPanel {
     var onHaloDragged: ((CGPoint) -> Void)?
     var onHaloDragEnded: ((CGPoint) -> Void)?
 
-    init() {
+    init(joinsFullScreenSpaces: Bool = false) {
         let initialSize = HaloView.preferredSize(for: AppSettings.makeDefaults().resolvedIndicatorSettings(for: .unknown))
         super.init(
             contentRect: CGRect(origin: .zero, size: initialSize),
@@ -47,9 +47,10 @@ final class OverlayPanel: NSPanel {
         ignoresMouseEvents = true
         hidesOnDeactivate = false
         animationBehavior = .none
-        // Keep the indicator available across ordinary Spaces, but let macOS remove it
-        // from another app's full-screen Space and restore it when that Space closes.
         collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        if joinsFullScreenSpaces {
+            collectionBehavior.insert(.fullScreenAuxiliary)
+        }
 
         rootView.frame = CGRect(origin: .zero, size: initialSize)
         rootView.autoresizingMask = [.width, .height]
@@ -81,6 +82,16 @@ final class OverlayPanel: NSPanel {
 
     func updateResolvedSettings(_ settings: ResolvedIndicatorSettings) {
         let previousSize = haloView.preferredSize
+        updateRendering(HaloView.Rendering(settings))
+        if previousSize != haloView.preferredSize, let currentCenterPoint, let currentScreen {
+            move(to: currentCenterPoint, on: currentScreen)
+        }
+    }
+
+    // The coordinator supplies the new center immediately after applying these
+    // settings. Don't move the resized window to its old center in between.
+    func updateRendering(_ rendering: HaloView.Rendering) {
+        let settings = rendering.settings
         resolvedSettings = settings
 
         if lastCompatibilityMode != settings.compatibilityMode {
@@ -88,16 +99,8 @@ final class OverlayPanel: NSPanel {
             lastCompatibilityMode = settings.compatibilityMode
         }
 
-        haloView.apply(settings: settings)
-
-        if !settings.shouldDisplay {
-            hide()
-            return
-        }
-
-        if previousSize != haloView.preferredSize {
-            relayoutCurrentPosition(force: true)
-        }
+        haloView.apply(rendering)
+        if !settings.shouldDisplay { hide() }
     }
 
     func move(to centerPoint: CGPoint?, on screen: NSScreen) {
@@ -127,17 +130,26 @@ final class OverlayPanel: NSPanel {
         lastHaloFrame = layout.haloFrame
     }
 
+    func followCaret(_ caret: CGRect, on screen: NSScreen) {
+        let gap: CGFloat = 3
+        let height = haloView.visualSize.height
+        let below = caret.minY - gap
+        // Only flip above when the full badge cannot fit below this line.
+        let centerY = below - height >= screen.frame.minY
+            ? below - height / 2
+            : caret.maxY + gap + height / 2
+        move(to: CGPoint(x: caret.midX, y: centerY), on: screen)
+    }
+
     func hide() {
         currentCenterPoint = nil
         if isVisible {
             orderOut(nil)
         }
-        lastFrameOrigin = CGPoint(x: -.greatestFiniteMagnitude, y: -.greatestFiniteMagnitude)
-        lastFrameSize = .zero
-        lastHaloFrame = .null
     }
 
     func setInteractive(_ isEnabled: Bool) {
+        guard haloView.isInteractive != isEnabled else { return }
         haloView.isInteractive = isEnabled
         ignoresMouseEvents = !isEnabled
 
@@ -146,32 +158,10 @@ final class OverlayPanel: NSPanel {
         }
     }
 
-    private func relayoutCurrentPosition(force: Bool) {
-        guard let currentCenterPoint, let currentScreen else { return }
-
-        let layout = layoutFor(centerPoint: currentCenterPoint, on: currentScreen)
-        if !force,
-           lastFrameOrigin == layout.frame.origin,
-           lastFrameSize == layout.frame.size,
-           lastHaloFrame == layout.haloFrame,
-           isVisible {
-            return
-        }
-
-        apply(layout: layout)
-        if isVisible {
-            orderFrontRegardless()
-        }
-
-        lastFrameOrigin = layout.frame.origin
-        lastFrameSize = layout.frame.size
-        lastHaloFrame = layout.haloFrame
-    }
-
     private func layoutFor(centerPoint: CGPoint, on screen: NSScreen) -> PanelLayout {
         let panelSize = haloView.preferredSize
-        let visualSize = HaloView.visualSize(for: resolvedSettings)
-        let padding = HaloView.renderingPadding(for: resolvedSettings)
+        let visualSize = haloView.visualSize
+        let padding = haloView.renderingPadding
         let desiredVisualOrigin = CGPoint(
             x: centerPoint.x - (visualSize.width / 2),
             y: centerPoint.y - (visualSize.height / 2)
@@ -210,8 +200,14 @@ final class OverlayPanel: NSPanel {
     }
 
     private func apply(layout: PanelLayout) {
-        setFrame(layout.frame, display: false)
-        haloView.frame = layout.haloFrame
+        if lastFrameSize != layout.frame.size {
+            setFrame(layout.frame, display: false)
+        } else if lastFrameOrigin != layout.frame.origin {
+            setFrameOrigin(layout.frame.origin)
+        }
+        if lastHaloFrame != layout.haloFrame {
+            haloView.frame = layout.haloFrame
+        }
     }
 
     private func forwardDrag(_ localCenterPoint: CGPoint, ended: Bool) {

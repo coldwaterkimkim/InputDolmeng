@@ -1,10 +1,45 @@
 import AppKit
+import ApplicationServices
 import Carbon
 import UniformTypeIdentifiers
+
+extension NSApplication {
+    func activateForSettings() {
+        if #available(macOS 14.0, *) {
+            activate()
+        } else {
+            activate(ignoringOtherApps: true)
+        }
+    }
+}
 
 private final class ControlPanelWindow: NSWindow {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
+}
+
+// Each generated PNG has its own editable settings. Old files only carried
+// their text in the filename, so don't borrow the colors of a different badge.
+private extension UploadedPNGAsset {
+    var recipeURL: URL { url.appendingPathExtension("json") }
+
+    func badgeSettings(fallback: GeneratedIndicatorBadgeSettings? = nil) -> GeneratedIndicatorBadgeSettings? {
+        let parts = url.deletingPathExtension().lastPathComponent.split(separator: "-", maxSplits: 4)
+        guard parts.count == 5, parts[0] == "editable", parts[1] == "badge",
+              InputSourceState(rawValue: String(parts[2])) != nil, Int(parts[3]) != nil else { return nil }
+        if let data = try? Data(contentsOf: recipeURL),
+           let badge = try? JSONDecoder().decode(GeneratedIndicatorBadgeSettings.self, from: data) {
+            return badge
+        }
+        let text = String(parts[4])
+        if let fallback {
+            let slug = fallback.text.replacingOccurrences(of: "/", with: "-")
+            if text == slug || (text.hasPrefix(slug + "-") && Int(text.dropFirst(slug.count + 1)) != nil) {
+                return fallback
+            }
+        }
+        return GeneratedIndicatorBadgeSettings(text: text)
+    }
 }
 
 private enum PanelLayout {
@@ -98,7 +133,7 @@ private final class SourceWorkspaceSection: NSObject, NSTextFieldDelegate {
 
     private let source: InputSourceState
     private let titleText: String
-    private let assetStore = ImageAssetStore.shared
+    private let assetStore: ImageAssetStore
     private let onUpdate: (@escaping (inout SourceIndicatorOverride) -> Void) -> Void
 
     private let disclosureButton = NSButton(title: "", target: nil, action: nil)
@@ -114,6 +149,7 @@ private final class SourceWorkspaceSection: NSObject, NSTextFieldDelegate {
     private let previewImageView = NSImageView(frame: .zero)
     private let assetPathLabel = NSTextField(wrappingLabelWithString: "")
     private let badgeTextField = NSTextField(string: "")
+    private let badgeLengthHint = NSTextField(labelWithString: "문구는 12자까지 입력할 수 있어.")
     private let badgeBackgroundWell = NSColorWell(frame: .zero)
     private let badgeTextWell = NSColorWell(frame: .zero)
     private let badgeFontPopup = NSPopUpButton(frame: .zero, pullsDown: false)
@@ -148,10 +184,12 @@ private final class SourceWorkspaceSection: NSObject, NSTextFieldDelegate {
     init(
         source: InputSourceState,
         title: String,
+        assetStore: ImageAssetStore,
         onUpdate: @escaping (@escaping (inout SourceIndicatorOverride) -> Void) -> Void
     ) {
         self.source = source
         self.titleText = title
+        self.assetStore = assetStore
         self.onUpdate = onUpdate
         super.init()
         buildUI()
@@ -161,10 +199,14 @@ private final class SourceWorkspaceSection: NSObject, NSTextFieldDelegate {
     func sync(
         settings: SourceIndicatorOverride,
         global: GlobalIndicatorSettings,
-        uploadedAssets: [UploadedPNGAsset]
+        uploadedAssets: [UploadedPNGAsset],
+        refreshAssets: Bool
     ) {
         currentGlobal = global
+        let previous = currentSettings
         currentSettings = resolvedSettings(from: settings, global: global)
+        guard refreshAssets || previous != currentSettings else { return }
+        let imageChanged = previous.customImagePath != currentSettings.customImagePath
         currentUploadedAssets = uploadedAssets
 
         isSyncingUI = true
@@ -177,10 +219,17 @@ private final class SourceWorkspaceSection: NSObject, NSTextFieldDelegate {
 
         showSwitch.state = currentSettings.isEnabled == true ? .on : .off
         selectItem(stylePopup, representedValue: currentSettings.style?.rawValue ?? IndicatorStyle.ring.rawValue)
-        rebuildAssetPopup(selectedPath: currentSettings.customImagePath)
-        previewImageView.image = loadImage(at: currentSettings.customImagePath)
-        assetPathLabel.stringValue = assetDescription(for: currentSettings.customImagePath)
-        syncBadgeControls(with: currentSettings.generatedBadge)
+        if refreshAssets || imageChanged {
+            rebuildAssetPopup(selectedPath: currentSettings.customImagePath)
+            previewImageView.image = loadImage(at: currentSettings.customImagePath)
+            assetPathLabel.stringValue = assetDescription(for: currentSettings.customImagePath)
+            assetPathLabel.textColor = currentSettings.customImagePath != nil && previewImageView.image == nil
+                ? .systemRed : .tertiaryLabelColor
+        }
+        // Badge edits are a draft until Generate & Use. Other settings must not erase them.
+        if previous.isEnabled == nil || imageChanged || previous.generatedBadge != currentSettings.generatedBadge {
+            restoreBadgeControls()
+        }
 
         let style = currentSettings.style ?? .ring
         let size = normalizedSize(currentSettings.size ?? style.fallbackSize, style: style)
@@ -196,6 +245,19 @@ private final class SourceWorkspaceSection: NSObject, NSTextFieldDelegate {
     func setActiveSource(_ activeSource: InputSourceState) {
         currentActiveSource = activeSource
         refreshHeader()
+    }
+
+    func restoreBadgeControls() {
+        let badge = currentSettings.generatedBadge
+        if let path = currentSettings.customImagePath, assetStore.containsImportedAsset(path: path) {
+            syncBadgeControls(with: UploadedPNGAsset(displayName: "", path: path).badgeSettings(fallback: badge))
+        } else {
+            syncBadgeControls(with: badge)
+        }
+    }
+
+    var imageUnavailable: Bool {
+        currentSettings.style == .customImage && previewImageView.image == nil
     }
 
     private func buildUI() {
@@ -258,6 +320,10 @@ private final class SourceWorkspaceSection: NSObject, NSTextFieldDelegate {
         badgeTextField.controlSize = .small
         badgeTextField.font = .systemFont(ofSize: 12)
         badgeTextField.focusRingType = .none
+        badgeTextField.placeholderString = "최대 12자"
+        badgeLengthHint.font = .systemFont(ofSize: 11)
+        badgeLengthHint.textColor = .systemRed
+        badgeLengthHint.isHidden = true
 
         for colorWell in [badgeBackgroundWell, badgeTextWell] {
             colorWell.translatesAutoresizingMaskIntoConstraints = false
@@ -289,6 +355,7 @@ private final class SourceWorkspaceSection: NSObject, NSTextFieldDelegate {
         detailStack.addArrangedSubview(showSwitch)
         detailStack.addArrangedSubview(PanelLayout.makeRow(label: "Style", content: stylePopup))
         detailStack.addArrangedSubview(buildBadgeEditorRow())
+        detailStack.addArrangedSubview(badgeLengthHint)
         detailStack.addArrangedSubview(buildBadgeColorRow())
         detailStack.addArrangedSubview(PanelLayout.makeRow(label: "Badge Font", content: badgeFontPopup))
         detailStack.addArrangedSubview(PanelLayout.makeSliderRow(
@@ -521,14 +588,15 @@ private final class SourceWorkspaceSection: NSObject, NSTextFieldDelegate {
             return
         }
 
-        if !isEnabled || style == .none {
+        if !isEnabled || style == .none || currentSettings.opacity == 0 {
             summaryLabel.stringValue = "Hidden"
             return
         }
 
         let size = intString(currentSettings.size ?? style.fallbackSize)
         let opacity = Int(((currentSettings.opacity ?? 1.0) * 100).rounded())
-        summaryLabel.stringValue = "\(style.displayLabel)  \(size)pt  \(opacity)%"
+        let name = imageUnavailable ? "PNG unavailable · Ring" : style.displayLabel
+        summaryLabel.stringValue = "\(name)  \(size)pt  \(opacity)%"
     }
 
     private func refreshAssetState() {
@@ -563,8 +631,9 @@ private final class SourceWorkspaceSection: NSObject, NSTextFieldDelegate {
     }
 
     private func loadImage(at path: String?) -> NSImage? {
-        guard let normalizedPath = normalizedPath(path) else { return nil }
-        return NSImage(contentsOfFile: normalizedPath)
+        guard let normalizedPath = normalizedPath(path),
+              let image = IndicatorImageCache.shared.image(at: normalizedPath) else { return nil }
+        return NSImage(cgImage: image, size: .zero)
     }
 
     private func syncBadgeControls(with badge: GeneratedIndicatorBadgeSettings?) {
@@ -596,6 +665,16 @@ private final class SourceWorkspaceSection: NSObject, NSTextFieldDelegate {
     }
 
     private func refreshBadgePreview() {
+        let tooLong = badgeTextField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).count > 12
+        generateBadgeButton.isEnabled = !tooLong
+        if badgeLengthHint.isHidden == tooLong {
+            badgeLengthHint.isHidden = !tooLong
+            onLayoutChanged?()
+        }
+        guard !tooLong else {
+            badgePreviewImageView.image = nil
+            return
+        }
         let badge = currentBadgeDraft()
         badgeStrokeWidthSlider.doubleValue = badge.strokeWidth
         badgeStrokeWidthValueLabel.stringValue = intString(badge.strokeWidth)
@@ -609,6 +688,9 @@ private final class SourceWorkspaceSection: NSObject, NSTextFieldDelegate {
     private func assetDescription(for path: String?) -> String {
         guard let normalizedPath = normalizedPath(path) else {
             return "저장된 PNG를 고르거나, 위에서 badge를 생성하거나, 직접 PNG를 업로드해."
+        }
+        guard previewImageView.image != nil else {
+            return "PNG를 읽을 수 없어. 다른 파일을 선택하거나 다시 업로드해."
         }
 
         if assetStore.containsImportedAsset(path: normalizedPath) {
@@ -700,11 +782,9 @@ private final class SourceWorkspaceSection: NSObject, NSTextFieldDelegate {
     }
 
     private func presentError(title: String, message: String) {
-        let alert = NSAlert()
-        alert.messageText = title
-        alert.informativeText = message
-        alert.alertStyle = .warning
-        alert.runModal()
+        assetPathLabel.stringValue = "\(title) · \(message)"
+        assetPathLabel.textColor = .systemRed
+        onLayoutChanged?()
     }
 
     @objc private func toggleExpanded() {
@@ -746,10 +826,22 @@ private final class SourceWorkspaceSection: NSObject, NSTextFieldDelegate {
     @objc private func assetChanged() {
         guard !isSyncingUI else { return }
         let selectedPath = normalizedPath(assetPopup.selectedItem?.representedObject as? String)
+        var badge: GeneratedIndicatorBadgeSettings?
+        if let selectedPath, assetStore.containsImportedAsset(path: selectedPath) {
+            do {
+                let asset = try assetStore.importPNG(from: URL(fileURLWithPath: selectedPath))
+                badge = asset.badgeSettings(fallback: selectedPath == currentSettings.customImagePath ? currentSettings.generatedBadge : nil)
+            } catch {
+                selectItem(assetPopup, representedValue: currentSettings.customImagePath ?? "")
+                presentError(title: "PNG 선택 실패", message: error.localizedDescription)
+                return
+            }
+        }
 
         onUpdate { settings in
             settings.isOverrideEnabled = true
             settings.customImagePath = selectedPath
+            settings.generatedBadge = badge
 
             if selectedPath != nil {
                 settings.style = .customImage
@@ -767,13 +859,18 @@ private final class SourceWorkspaceSection: NSObject, NSTextFieldDelegate {
         panel.allowedContentTypes = [.png]
 
         guard panel.runModal() == .OK, let url = panel.url else { return }
+        importPNG(from: url)
+    }
 
+    private func importPNG(from url: URL) {
         do {
             let asset = try assetStore.importPNG(from: url)
+            let badge = asset.badgeSettings()
             onUpdate { settings in
                 settings.isOverrideEnabled = true
                 settings.style = .customImage
                 settings.customImagePath = asset.path
+                settings.generatedBadge = badge
             }
         } catch {
             presentError(title: "PNG 업로드 실패", message: error.localizedDescription)
@@ -785,6 +882,7 @@ private final class SourceWorkspaceSection: NSObject, NSTextFieldDelegate {
 
         onUpdate { settings in
             settings.customImagePath = nil
+            settings.generatedBadge = nil
 
             if settings.style == .customImage {
                 settings.style = .ring
@@ -798,11 +896,12 @@ private final class SourceWorkspaceSection: NSObject, NSTextFieldDelegate {
     }
 
     @objc private func generateBadgePNG() {
-        guard !isSyncingUI else { return }
+        guard !isSyncingUI, generateBadgeButton.isEnabled else { return }
 
         let badge = currentBadgeDraft()
         do {
             let asset = try assetStore.generateBadgePNG(badge, source: source)
+            try JSONEncoder().encode(badge).write(to: asset.recipeURL, options: .atomic)
             onUpdate { settings in
                 settings.isOverrideEnabled = true
                 settings.style = .customImage
@@ -878,17 +977,23 @@ private final class SourceWorkspaceSection: NSObject, NSTextFieldDelegate {
         onUpdate { settings in
             settings = AppSettings.defaultSourceSettings(for: self.source, global: self.currentGlobal)
         }
+        restoreBadgeControls()
     }
 }
 
 final class ControlPanelController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate {
     var onQuit: (() -> Void)?
     var onOpenDisplayIndicatorLayout: (() -> Void)?
-    var onRequestKeyboardAccess: (() -> Void)?
+    var onRequestAccessibilityAccess: (() -> Void)?
+    var onSelectFollowCaret: (() -> Void)?
+    var onInstallCaretHelper: (() -> Void)?
+    var onRegisterShortcut: ((KeyboardShortcut) -> Bool)?
     var onWindowWillClose: (() -> Void)?
 
-    private let settingsStore = SettingsStore.shared
-    private let imageAssetStore = ImageAssetStore.shared
+    private let settingsStore: SettingsStore
+    private let imageAssetStore: ImageAssetStore
+    private var uploadedAssets: [UploadedPNGAsset] = []
+    private var lastPanelSettings: AppSettings?
 
     private let statusLabel = NSTextField(labelWithString: "")
     private let effectiveLabel = NSTextField(labelWithString: "")
@@ -902,8 +1007,14 @@ final class ControlPanelController: NSWindowController, NSWindowDelegate, NSText
     private let dockIndicatorSwitch = NSButton(checkboxWithTitle: "Show Display Indicators", target: nil, action: nil)
     private let alwaysShowSwitch = NSButton(checkboxWithTitle: "Always Show Indicator", target: nil, action: nil)
     private let shortcutButton = NSButton(title: KeyboardShortcut.defaultAlwaysShowToggle.displayLabel, target: nil, action: nil)
+    private let shortcutStatusLabel = NSTextField(wrappingLabelWithString: "")
+    private var shortcutAvailable = true
     private let dockIdleSlider = NSSlider(value: 5, minValue: 0, maxValue: 30, target: nil, action: nil)
     private let dockIdleValueLabel = NSTextField(labelWithString: "5s")
+    private let placementControl = NSSegmentedControl(
+        labels: ["Fixed", "Follow Caret"], trackingMode: .selectOne, target: nil, action: nil
+    )
+    private let fixedLayoutControls = NSStackView()
     private let displayIndicatorCountLabel = NSTextField(labelWithString: "")
     private let globalSizeSlider = NSSlider(
         value: 18,
@@ -921,35 +1032,42 @@ final class ControlPanelController: NSWindowController, NSWindowDelegate, NSText
     private let eightEdgePresetButton = NSButton(title: "8 Edges", target: nil, action: nil)
     private let openDisplayIndicatorLayoutButton = NSButton(title: "Open Indicator Layout Window", target: nil, action: nil)
     private let resetDisplayIndicatorsButton = NSButton(title: "Reset to One Indicator", target: nil, action: nil)
-    private let keyboardAccessInfoLabel = NSTextField(wrappingLabelWithString: "Keyboard input in other apps needs macOS Accessibility access.")
-    private let requestKeyboardAccessButton = NSButton(title: "Request Keyboard Access", target: nil, action: nil)
+    private let accessibilityInfoLabel = NSTextField(wrappingLabelWithString: "")
+    private let requestAccessibilityButton = NSButton(title: "Request Accessibility Access", target: nil, action: nil)
+    private let caretHelperLabel = NSTextField(wrappingLabelWithString: "")
+    private let installCaretHelperButton = NSButton(title: "Install Caret Helper…", target: nil, action: nil)
     private let resetAllButton = NSButton(title: "Reset All Sources", target: nil, action: nil)
 
-    private lazy var koreanSection = SourceWorkspaceSection(source: .korean, title: "Korean") { [weak self] mutate in
+    private lazy var koreanSection = SourceWorkspaceSection(source: .korean, title: "Korean", assetStore: imageAssetStore) { [weak self] mutate in
         self?.settingsStore.updateOverride(for: .korean, mutate)
     }
-    private lazy var englishSection = SourceWorkspaceSection(source: .english, title: "English") { [weak self] mutate in
+    private lazy var englishSection = SourceWorkspaceSection(source: .english, title: "English", assetStore: imageAssetStore) { [weak self] mutate in
         self?.settingsStore.updateOverride(for: .english, mutate)
     }
-    private lazy var unknownSection = SourceWorkspaceSection(source: .unknown, title: "Other") { [weak self] mutate in
+    private lazy var unknownSection = SourceWorkspaceSection(source: .unknown, title: "Other", assetStore: imageAssetStore) { [weak self] mutate in
         self?.settingsStore.updateOverride(for: .unknown, mutate)
     }
 
     private var settingsObserver: NSObjectProtocol?
+    private var hasAccessibilityAccess = AXIsProcessTrusted()
+    private var caretHelperState: CaretHelperBridge.State = .inactive
     private var foregroundWorkItems: [DispatchWorkItem] = []
     private var shortcutCaptureMonitor: Any?
     private var isSyncingUI = false
     private var currentSnapshot = InputSourceSnapshot.unknown
 
-    init() {
+    init(settingsStore: SettingsStore = .shared, imageAssetStore: ImageAssetStore = .shared) {
+        self.settingsStore = settingsStore
+        self.imageAssetStore = imageAssetStore
         let panel = ControlPanelWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 520, height: 760),
+            contentRect: NSRect(x: 0, y: 0, width: 570, height: 760),
             styleMask: [.titled, .closable, .resizable, .miniaturizable],
             backing: .buffered,
             defer: false
         )
         panel.title = "울트라돌멩의 인풋소스인디케이터 설정"
         panel.level = .normal
+        panel.contentMinSize = NSSize(width: 570, height: 320)
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
         panel.collectionBehavior = [.moveToActiveSpace]
@@ -968,6 +1086,7 @@ final class ControlPanelController: NSWindowController, NSWindowDelegate, NSText
         if let settingsObserver {
             NotificationCenter.default.removeObserver(settingsObserver)
         }
+        NotificationCenter.default.removeObserver(self, name: NSApplication.didBecomeActiveNotification, object: NSApp)
         cancelForegroundWorkItems()
         stopCapturingShortcut()
     }
@@ -997,8 +1116,13 @@ final class ControlPanelController: NSWindowController, NSWindowDelegate, NSText
 
     func windowWillClose(_ notification: Notification) {
         cancelForegroundWorkItems()
+        stopCapturingShortcut()
         hideDockIconSoon()
         onWindowWillClose?()
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        stopCapturingShortcut()
     }
 
     func update(snapshot: InputSourceSnapshot) {
@@ -1008,6 +1132,18 @@ final class ControlPanelController: NSWindowController, NSWindowDelegate, NSText
         koreanSection.setActiveSource(snapshot.state)
         englishSection.setActiveSource(snapshot.state)
         unknownSection.setActiveSource(snapshot.state)
+    }
+
+    func updateShortcutAvailability(_ available: Bool) {
+        shortcutAvailable = available
+        setShortcutStatus(available ? "" : "저장된 단축키를 등록할 수 없어. 다른 단축키를 선택해.")
+    }
+
+    private func setShortcutStatus(_ message: String) {
+        guard shortcutStatusLabel.stringValue != message else { return }
+        shortcutStatusLabel.stringValue = message
+        shortcutStatusLabel.isHidden = message.isEmpty
+        adjustWindowToContent(animated: false)
     }
 
     private func buildPanel() {
@@ -1054,13 +1190,26 @@ final class ControlPanelController: NSWindowController, NSWindowDelegate, NSText
         appStack.addArrangedSubview(masterSwitch)
         appStack.addArrangedSubview(menuBarSwitch)
         appStack.addArrangedSubview(dockIndicatorSwitch)
-        appStack.addArrangedSubview(alwaysShowSwitch)
-        appStack.addArrangedSubview(PanelLayout.makeRow(label: "Toggle Shortcut", content: shortcutButton))
-        appStack.addArrangedSubview(PanelLayout.makeSliderRow(label: "Dock Idle", slider: dockIdleSlider, valueLabel: dockIdleValueLabel))
+
+        placementControl.setAccessibilityLabel("Indicator placement")
+        appStack.addArrangedSubview(PanelLayout.makeRow(label: "Placement", content: placementControl))
+
+        fixedLayoutControls.orientation = .vertical
+        fixedLayoutControls.alignment = .leading
+        fixedLayoutControls.spacing = appStack.spacing
+        appStack.addArrangedSubview(fixedLayoutControls)
+        fixedLayoutControls.addArrangedSubview(alwaysShowSwitch)
+        fixedLayoutControls.addArrangedSubview(PanelLayout.makeRow(label: "Toggle Shortcut", content: shortcutButton))
+        shortcutStatusLabel.font = .systemFont(ofSize: 11)
+        shortcutStatusLabel.textColor = .systemRed
+        shortcutStatusLabel.preferredMaxLayoutWidth = 410
+        shortcutStatusLabel.isHidden = true
+        fixedLayoutControls.addArrangedSubview(shortcutStatusLabel)
+        fixedLayoutControls.addArrangedSubview(PanelLayout.makeSliderRow(label: "Dock Idle", slider: dockIdleSlider, valueLabel: dockIdleValueLabel))
 
         displayIndicatorCountLabel.font = .systemFont(ofSize: 11)
         displayIndicatorCountLabel.textColor = .secondaryLabelColor
-        appStack.addArrangedSubview(displayIndicatorCountLabel)
+        fixedLayoutControls.addArrangedSubview(displayIndicatorCountLabel)
 
         let dockButtons = NSStackView()
         dockButtons.orientation = .horizontal
@@ -1070,7 +1219,7 @@ final class ControlPanelController: NSWindowController, NSWindowDelegate, NSText
         dockButtons.addArrangedSubview(removeDisplayIndicatorButton)
         dockButtons.addArrangedSubview(openDisplayIndicatorLayoutButton)
         dockButtons.addArrangedSubview(NSView())
-        appStack.addArrangedSubview(dockButtons)
+        fixedLayoutControls.addArrangedSubview(dockButtons)
 
         let presetButtons = NSStackView()
         presetButtons.orientation = .horizontal
@@ -1080,17 +1229,25 @@ final class ControlPanelController: NSWindowController, NSWindowDelegate, NSText
         presetButtons.addArrangedSubview(eightEdgePresetButton)
         presetButtons.addArrangedSubview(resetDisplayIndicatorsButton)
         presetButtons.addArrangedSubview(NSView())
-        appStack.addArrangedSubview(presetButtons)
+        fixedLayoutControls.addArrangedSubview(presetButtons)
 
-        keyboardAccessInfoLabel.font = .systemFont(ofSize: 10)
-        keyboardAccessInfoLabel.textColor = .tertiaryLabelColor
-        keyboardAccessInfoLabel.maximumNumberOfLines = 2
-        keyboardAccessInfoLabel.preferredMaxLayoutWidth = 390
-        appStack.addArrangedSubview(keyboardAccessInfoLabel)
+        accessibilityInfoLabel.font = .systemFont(ofSize: 10)
+        accessibilityInfoLabel.textColor = .secondaryLabelColor
+        accessibilityInfoLabel.maximumNumberOfLines = 2
+        accessibilityInfoLabel.preferredMaxLayoutWidth = 390
+        appStack.addArrangedSubview(accessibilityInfoLabel)
 
-        requestKeyboardAccessButton.bezelStyle = .rounded
-        requestKeyboardAccessButton.controlSize = .small
-        appStack.addArrangedSubview(requestKeyboardAccessButton)
+        requestAccessibilityButton.bezelStyle = .rounded
+        requestAccessibilityButton.controlSize = .small
+        appStack.addArrangedSubview(requestAccessibilityButton)
+
+        caretHelperLabel.font = .systemFont(ofSize: 10)
+        caretHelperLabel.textColor = .secondaryLabelColor
+        caretHelperLabel.preferredMaxLayoutWidth = 390
+        appStack.addArrangedSubview(caretHelperLabel)
+        installCaretHelperButton.bezelStyle = .rounded
+        installCaretHelperButton.controlSize = .small
+        appStack.addArrangedSubview(installCaretHelperButton)
 
         let appButtons = NSStackView()
         appButtons.orientation = .horizontal
@@ -1148,7 +1305,7 @@ final class ControlPanelController: NSWindowController, NSWindowDelegate, NSText
             documentView.topAnchor.constraint(equalTo: scrollView.contentView.topAnchor),
             documentView.leadingAnchor.constraint(equalTo: scrollView.contentView.leadingAnchor),
             documentView.trailingAnchor.constraint(equalTo: scrollView.contentView.trailingAnchor),
-            documentView.bottomAnchor.constraint(equalTo: scrollView.contentView.bottomAnchor),
+            // The stack determines the document height independently of the viewport.
             documentView.widthAnchor.constraint(equalTo: scrollView.contentView.widthAnchor),
 
             root.topAnchor.constraint(equalTo: documentView.topAnchor, constant: 14),
@@ -1180,6 +1337,9 @@ final class ControlPanelController: NSWindowController, NSWindowDelegate, NSText
         dockIdleSlider.action = #selector(dockIdleChanged)
         dockIdleSlider.isContinuous = true
 
+        placementControl.target = self
+        placementControl.action = #selector(placementChanged)
+
         globalSizeSlider.target = self
         globalSizeSlider.action = #selector(globalSizeChanged)
         globalSizeSlider.isContinuous = true
@@ -1210,26 +1370,56 @@ final class ControlPanelController: NSWindowController, NSWindowDelegate, NSText
         resetDisplayIndicatorsButton.target = self
         resetDisplayIndicatorsButton.action = #selector(resetDisplayIndicators)
 
-        requestKeyboardAccessButton.target = self
-        requestKeyboardAccessButton.action = #selector(requestKeyboardAccess)
+        requestAccessibilityButton.target = self
+        requestAccessibilityButton.action = #selector(requestAccessibilityAccess)
+        installCaretHelperButton.target = self
+        installCaretHelperButton.action = #selector(confirmCaretHelperInstall)
 
         resetAllButton.target = self
         resetAllButton.action = #selector(resetAll)
     }
 
     private func bindSettings() {
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(refreshAccessibilityAccess(_:)),
+            name: NSApplication.didBecomeActiveNotification,
+            object: NSApp
+        )
         settingsObserver = NotificationCenter.default.addObserver(
             forName: .inputAwarenessSettingsDidChange,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
-            guard let self else { return }
+        ) { [weak self] notification in
+            guard let self, notification.object as? SettingsStore === self.settingsStore else { return }
             self.syncUI(from: self.settingsStore.settings)
-            self.adjustWindowToContent(animated: self.window?.isVisible == true)
         }
     }
 
-    private func syncUI(from settings: AppSettings) {
+    private func syncUI(from settings: AppSettings, reloadLibrary: Bool = false) {
+        // Placement drags only affect this panel if the indicator count changes.
+        let count = settings.global.displayIndicators.count
+        let countText = "Display indicators: \(count)"
+        if displayIndicatorCountLabel.stringValue != countText {
+            displayIndicatorCountLabel.stringValue = countText
+            removeDisplayIndicatorButton.isEnabled = count > 1
+        }
+        var panelSettings = settings
+        panelSettings.global.displayIndicators = []
+        let previous = lastPanelSettings
+        guard reloadLibrary || panelSettings != previous else { return }
+        lastPanelSettings = panelSettings
+        let refreshAssets = reloadLibrary || previous == nil || InputSourceState.allCases.contains { source in
+            guard let path = settings.perSource[source].customImagePath,
+                  path != previous?.perSource[source].customImagePath else { return false }
+            return !uploadedAssets.contains(where: { $0.path == path })
+        }
+        if refreshAssets {
+            // Directory enumeration can return /private/var for an asset saved through /var.
+            uploadedAssets = imageAssetStore.listAssets().map {
+                UploadedPNGAsset(displayName: $0.displayName, path: $0.url.standardizedFileURL.path)
+            }
+        }
         isSyncingUI = true
         defer { isSyncingUI = false }
 
@@ -1237,25 +1427,33 @@ final class ControlPanelController: NSWindowController, NSWindowDelegate, NSText
         menuBarSwitch.state = settings.global.showsMenuBarIcon ? .on : .off
         dockIndicatorSwitch.state = settings.global.showsDockIndicator ? .on : .off
         alwaysShowSwitch.state = settings.global.alwaysShowsDockIndicator ? .on : .off
-        shortcutButton.title = settings.global.alwaysShowToggleShortcut.displayLabel
+        if shortcutCaptureMonitor == nil {
+            shortcutButton.title = settings.global.alwaysShowToggleShortcut.displayLabel
+        }
+        dockIdleSlider.maxValue = max(dockIdleSlider.maxValue, settings.global.dockIndicatorIdleSeconds)
         dockIdleSlider.doubleValue = settings.global.dockIndicatorIdleSeconds
         dockIdleValueLabel.stringValue = dockIdleLabel(for: settings.global.dockIndicatorIdleSeconds)
-        displayIndicatorCountLabel.stringValue = "Display indicators: \(settings.global.displayIndicators.count)"
-        removeDisplayIndicatorButton.isEnabled = settings.global.displayIndicators.count > 1
+        let followsCaret = settings.global.placementMode == .followCaret
+        placementControl.selectedSegment = followsCaret ? 1 : 0
+        fixedLayoutControls.isHidden = followsCaret
+        if followsCaret { stopCapturingShortcut() }
+        updateAccessibilityControls(for: settings.global.placementMode)
         setGlobalSizeControls(to: settings.global.size)
         globalOpacitySlider.doubleValue = min(max(settings.global.opacity, 0), 1)
         globalOpacityValueLabel.stringValue = decimalLabel(for: settings.global.opacity)
 
-        let uploadedAssets = imageAssetStore.listAssets()
+        for (source, section) in sections {
+            section.sync(settings: settings.perSource[source], global: settings.global,
+                         uploadedAssets: uploadedAssets, refreshAssets: refreshAssets)
+        }
         effectiveLabel.stringValue = effectiveSummary(settings.resolvedIndicatorSettings(for: currentSnapshot.state))
+        if let previous, previous.global.placementMode != settings.global.placementMode || refreshAssets {
+            adjustWindowToContent(animated: false)
+        }
+    }
 
-        koreanSection.sync(settings: settings.perSource.korean, global: settings.global, uploadedAssets: uploadedAssets)
-        englishSection.sync(settings: settings.perSource.english, global: settings.global, uploadedAssets: uploadedAssets)
-        unknownSection.sync(settings: settings.perSource.unknown, global: settings.global, uploadedAssets: uploadedAssets)
-
-        koreanSection.setActiveSource(currentSnapshot.state)
-        englishSection.setActiveSource(currentSnapshot.state)
-        unknownSection.setActiveSource(currentSnapshot.state)
+    private var sections: [(InputSourceState, SourceWorkspaceSection)] {
+        [(.korean, koreanSection), (.english, englishSection), (.unknown, unknownSection)]
     }
 
     private func configureLayoutCallbacks() {
@@ -1291,8 +1489,6 @@ final class ControlPanelController: NSWindowController, NSWindowDelegate, NSText
         let maxContentHeight = max(minContentHeight, visibleFrame.height * 0.82 - titleBarHeight)
         let targetContentHeight = min(max(desiredDocumentHeight, minContentHeight), maxContentHeight)
 
-        scrollView.hasVerticalScroller = desiredDocumentHeight > maxContentHeight + 1
-
         var targetFrame = window.frame
         let targetContentRect = NSRect(
             x: 0,
@@ -1303,22 +1499,35 @@ final class ControlPanelController: NSWindowController, NSWindowDelegate, NSText
         let frameForContent = window.frameRect(forContentRect: targetContentRect)
         targetFrame.origin.y += targetFrame.height - frameForContent.height
         targetFrame.size.height = frameForContent.height
+        targetFrame.origin.y = max(visibleFrame.minY, min(visibleFrame.maxY - targetFrame.height, targetFrame.minY))
 
-        guard abs(targetFrame.height - window.frame.height) > 0.5 else { return }
-        window.setFrame(targetFrame, display: true, animate: animated)
+        guard targetFrame != window.frame else { return }
+        window.setFrame(targetFrame, display: window.isVisible, animate: animated && window.isVisible)
     }
 
     private func effectiveSummary(_ resolved: ResolvedIndicatorSettings) -> String {
+        let global = settingsStore.settings.global
         if !resolved.masterEnabled {
-            return "Indicator off"
+            return "표시가 꺼져 있어. App에서 Show Indicator를 켜."
+        }
+
+        if !global.showsDockIndicator && !(global.placementMode == .fixed && global.alwaysShowsDockIndicator) {
+            return "표시가 꺼져 있어. App에서 Show Display Indicators를 켜."
         }
 
         if !resolved.sourceEnabled {
-            return "Source off"
+            return "현재 언어의 Show Indicator를 켜."
         }
 
         if resolved.style == .none {
             return "Style: None (hidden)"
+        }
+        if resolved.opacity == 0 { return "투명도가 0%야. Opacity를 높여." }
+        if global.placementMode == .followCaret && !hasAccessibilityAccess {
+            return "Follow Caret를 사용하려면 손쉬운 사용 권한을 허용해."
+        }
+        if sections.first(where: { $0.0 == resolved.source })?.1.imageUnavailable == true {
+            return "PNG를 읽을 수 없어. 현재 언어의 Custom PNG를 다시 선택해."
         }
 
         return "\(resolved.style.displayLabel)  \(Int(resolved.size.rounded()))pt  \(Int((resolved.opacity * 100).rounded()))%"
@@ -1440,6 +1649,18 @@ final class ControlPanelController: NSWindowController, NSWindowDelegate, NSText
         }
     }
 
+    @objc private func placementChanged() {
+        guard !isSyncingUI else { return }
+        let mode: IndicatorPlacementMode = placementControl.selectedSegment == 0 ? .fixed : .followCaret
+        guard mode != settingsStore.settings.global.placementMode else { return }
+        settingsStore.updateGlobal { global in
+            global.placementMode = mode
+        }
+        if mode == .followCaret {
+            onSelectFollowCaret?()
+        }
+    }
+
     @objc private func globalSizeChanged() {
         guard !isSyncingUI else { return }
         let value = IndicatorSizePolicy.normalized(
@@ -1485,32 +1706,42 @@ final class ControlPanelController: NSWindowController, NSWindowDelegate, NSText
         shortcutButton.title = "Press shortcut..."
 
         shortcutCaptureMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self else { return event }
-
-            if event.keyCode == UInt16(kVK_Escape) {
-                self.stopCapturingShortcut()
-                self.shortcutButton.title = self.settingsStore.settings.global.alwaysShowToggleShortcut.displayLabel
-                return nil
-            }
-
-            guard let shortcut = self.shortcut(from: event) else {
-                self.shortcutButton.title = "Use 2 modifiers + key"
-                return nil
-            }
-
-            self.stopCapturingShortcut()
-            self.shortcutButton.title = shortcut.displayLabel
-            self.settingsStore.updateGlobal { global in
-                global.alwaysShowToggleShortcut = shortcut
-            }
+            guard let self, event.window === self.window else { return event }
+            self.captureShortcut(event)
             return nil
         }
     }
 
+    private func captureShortcut(_ event: NSEvent) {
+        if event.keyCode == UInt16(kVK_Escape) {
+            stopCapturingShortcut()
+            return
+        }
+        guard let shortcut = shortcut(from: event) else {
+            shortcutButton.title = "Use 2 modifiers + key"
+            return
+        }
+        stopCapturingShortcut()
+        guard onRegisterShortcut?(shortcut) != false else {
+            setShortcutStatus(shortcutAvailable
+                ? "새 단축키를 등록할 수 없어. 기존 단축키를 유지했어. 다른 조합을 선택해."
+                : "단축키를 등록할 수 없어. 다른 조합을 선택해.")
+            return
+        }
+        updateShortcutAvailability(true)
+        settingsStore.updateGlobal { $0.alwaysShowToggleShortcut = shortcut }
+    }
+
     @objc private func addDisplayIndicator() {
+        let screenSize = presetReferenceScreenSize()
+        let placement = DisplayIndicatorLayoutWindowController.newPlacement(
+            among: settingsStore.settings.global.displayIndicators,
+            screenSize: screenSize,
+            indicatorSize: currentDisplayIndicatorSize(fittingIn: screenSize)
+        )
         settingsStore.updateGlobal { global in
             global.showsDockIndicator = true
-            global.displayIndicators.append(.centeredDefault())
+            global.displayIndicators.append(placement)
         }
     }
 
@@ -1564,12 +1795,101 @@ final class ControlPanelController: NSWindowController, NSWindowDelegate, NSText
         }
     }
 
-    @objc private func requestKeyboardAccess() {
-        onRequestKeyboardAccess?()
+    @objc private func requestAccessibilityAccess() {
+        onRequestAccessibilityAccess?()
+    }
+
+    @objc private func refreshAccessibilityAccess(_ notification: Notification) {
+        let granted = AXIsProcessTrusted()
+        let changed = hasAccessibilityAccess != granted
+        hasAccessibilityAccess = granted
+        if window?.isVisible == true {
+            syncUI(from: settingsStore.settings, reloadLibrary: true)
+        } else if changed {
+            updateAccessibilityControls(for: settingsStore.settings.global.placementMode)
+            effectiveLabel.stringValue = effectiveSummary(settingsStore.effectiveSettings(for: currentSnapshot.state))
+        }
+    }
+
+    private func updateAccessibilityControls(for mode: IndicatorPlacementMode) {
+        if mode == .followCaret {
+            accessibilityInfoLabel.stringValue = hasAccessibilityAccess
+                ? "Accessibility access is enabled for Follow Caret."
+                : "Accessibility access is off. Allow this app in System Settings → Privacy & Security → Accessibility."
+            requestAccessibilityButton.title = "Open Accessibility Settings…"
+            requestAccessibilityButton.isHidden = hasAccessibilityAccess
+        } else {
+            accessibilityInfoLabel.stringValue = hasAccessibilityAccess
+                ? "Accessibility access is enabled for keyboard activity."
+                : "Keyboard activity in other apps needs macOS Accessibility access."
+            requestAccessibilityButton.title = "Request Accessibility Access"
+            requestAccessibilityButton.isHidden = hasAccessibilityAccess
+        }
+        updateCaretHelperControls(for: mode)
+    }
+
+    func updateCaretHelper(_ state: CaretHelperBridge.State) {
+        guard state != caretHelperState else { return }
+        caretHelperState = state
+        let buttonWasHidden = installCaretHelperButton.isHidden
+        let labelWasHidden = caretHelperLabel.isHidden
+        updateCaretHelperControls(for: settingsStore.settings.global.placementMode)
+        if window?.isVisible == true,
+           buttonWasHidden != installCaretHelperButton.isHidden || labelWasHidden != caretHelperLabel.isHidden {
+            adjustWindowToContent(animated: false)
+        }
+    }
+
+    private func updateCaretHelperControls(for mode: IndicatorPlacementMode) {
+        caretHelperLabel.isHidden = mode != .followCaret || !hasAccessibilityAccess || caretHelperState == .inactive
+        installCaretHelperButton.isHidden = true
+        installCaretHelperButton.title = "Install Caret Helper…"
+        guard !caretHelperLabel.isHidden else { return }
+        switch caretHelperState {
+        case .needsInstallation:
+            caretHelperLabel.stringValue = "The optional helper locates the caret in empty fields in supported editors."
+            installCaretHelperButton.isHidden = false
+        case .failed(let message):
+            caretHelperLabel.stringValue = "\(message) If the installed helper is up to date, Retry reconnects without copying it."
+            installCaretHelperButton.title = "Retry Caret Helper…"
+            installCaretHelperButton.isHidden = false
+        case .waiting:
+            caretHelperLabel.stringValue = "Caret Helper is ready for an input field."
+        case .connected:
+            caretHelperLabel.stringValue = "Caret Helper is connected."
+        case .inactive:
+            break
+        }
+    }
+
+    @objc private func confirmCaretHelperInstall() {
+        guard let window, !installCaretHelperButton.isHidden else { return }
+        let alert = NSAlert()
+        if case .failed = caretHelperState {
+            alert.messageText = "Retry the caret helper?"
+            alert.informativeText = "If the installed helper is up to date, Retry reconnects without copying it. Otherwise, the helper will be installed or updated in ~/Library/Input Methods. Your current keyboard layout stays selected."
+            alert.addButton(withTitle: "Retry")
+        } else {
+            alert.messageText = "Install the caret helper?"
+            alert.informativeText = "This installs a local macOS input palette in ~/Library/Input Methods. The palette supplies caret positions in empty fields while Follow Caret is on. Your current keyboard layout stays selected."
+            alert.addButton(withTitle: "Install")
+        }
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self, response == .alertFirstButtonReturn,
+                  self.settingsStore.settings.global.placementMode == .followCaret,
+                  AXIsProcessTrusted() else { return }
+            self.onInstallCaretHelper?()
+        }
     }
 
     @objc private func resetAll() {
-        settingsStore.resetToDefaults()
+        settingsStore.update { settings in
+            for source in InputSourceState.allCases {
+                settings.perSource[source] = AppSettings.defaultSourceSettings(for: source, global: settings.global)
+            }
+        }
+        for (_, section) in sections { section.restoreBadgeControls() }
     }
 
     @objc private func handleQuit() {
@@ -1587,8 +1907,7 @@ final class ControlPanelController: NSWindowController, NSWindowDelegate, NSText
     private func bringSettingsWindowToFront() {
         guard let window else { return }
 
-        NSRunningApplication.current.activate(options: [.activateIgnoringOtherApps])
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activateForSettings()
         window.makeKeyAndOrderFront(nil)
         window.orderFrontRegardless()
         window.makeKey()
@@ -1612,6 +1931,7 @@ final class ControlPanelController: NSWindowController, NSWindowDelegate, NSText
         if let shortcutCaptureMonitor {
             NSEvent.removeMonitor(shortcutCaptureMonitor)
             self.shortcutCaptureMonitor = nil
+            shortcutButton.title = settingsStore.settings.global.alwaysShowToggleShortcut.displayLabel
         }
     }
 

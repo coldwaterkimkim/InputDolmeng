@@ -1,94 +1,28 @@
 #!/bin/zsh
-
-set -uo pipefail
-
-ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
-APP_PATH="/tmp/InputAwareness.app"
-SRC_DIR="$ROOT_DIR/InputAwareness"
-BUNDLE_ID="com.codex.InputAwareness.local"
-
-build_and_run() {
-  echo ""
-  echo "━━━ Building… ━━━"
-
-  # Kill previous instance
-  pkill -f "$APP_PATH/Contents/MacOS/InputAwareness" 2>/dev/null || true
-  sleep 0.3
-
-  rm -rf "$APP_PATH"
-  mkdir -p "$APP_PATH/Contents/MacOS" "$APP_PATH/Contents/Resources"
-
-  if swiftc -sdk "$(xcrun --show-sdk-path)" \
-    -target arm64-apple-macos13.0 \
-    -framework AppKit \
-    -framework Carbon \
-    "$SRC_DIR/App/main.swift" \
-    "$SRC_DIR/App/AppDelegate.swift" \
-    "$SRC_DIR/App/StatusItemController.swift" \
-    "$SRC_DIR/App/ControlPanelController.swift" \
-    "$SRC_DIR/App/DisplayIndicatorLayoutWindowController.swift" \
-    "$SRC_DIR/Monitoring/InputSourceMonitor.swift" \
-    "$SRC_DIR/Monitoring/UserActivityMonitor.swift" \
-    "$SRC_DIR/Overlay/HaloView.swift" \
-    "$SRC_DIR/Overlay/OverlayPanel.swift" \
-    "$SRC_DIR/Overlay/OverlayCoordinator.swift" \
-    "$SRC_DIR/Support/AppSettings.swift" \
-    "$SRC_DIR/Support/ImageAssetStore.swift" \
-    "$SRC_DIR/Support/SettingsStore.swift" \
-    -o "$APP_PATH/Contents/MacOS/InputAwareness" 2>&1; then
-
-    cp "$SRC_DIR/Info.plist" "$APP_PATH/Contents/Info.plist"
-    /usr/libexec/PlistBuddy -c "Set :CFBundleExecutable InputAwareness" "$APP_PATH/Contents/Info.plist"
-    /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE_ID" "$APP_PATH/Contents/Info.plist"
-    /usr/libexec/PlistBuddy -c "Set :CFBundleName InputAwareness" "$APP_PATH/Contents/Info.plist"
-
-    chmod +x "$APP_PATH/Contents/MacOS/InputAwareness"
-    codesign --force --deep --sign - "$APP_PATH" 2>/dev/null
-
-    echo "✓ Build OK — launching"
-    open -n "$APP_PATH"
-  else
-    echo "✗ Build failed"
-  fi
-}
-
-watch_loop() {
-  echo "Watching $SRC_DIR for .swift changes…"
-  echo "Press Ctrl+C to stop"
-  echo ""
-
-  local last_hash=""
-
-  while true; do
-    # Hash all swift files to detect changes
-    local current_hash
-    current_hash=$(find "$SRC_DIR" -name '*.swift' -exec md5 -q {} + 2>/dev/null | md5 -q)
-
-    if [[ "$current_hash" != "$last_hash" && -n "$last_hash" ]]; then
-      build_and_run
-    fi
-
-    last_hash="$current_hash"
-    sleep 1
-  done
-}
-
-cleanup() {
-  echo ""
-  echo "Stopping…"
-  pkill -f "$APP_PATH/Contents/MacOS/InputAwareness" 2>/dev/null || true
-  exit 0
-}
-
-trap cleanup INT TERM
-
-# --- entry ---
+set -euo pipefail
+root="${0:A:h}"
 case "${1:-}" in
-  --watch|-w)
-    build_and_run
-    watch_loop
-    ;;
-  *)
-    build_and_run
-    ;;
+  --watch|-w) shift ;;
+  --build-only|--target|--help|-h) exec "$root/run_local.sh" "$@" ;;
+  '') exec "$root/run_local.sh" ;;
+  *) print -u2 'Usage: dev.sh [--watch | --build-only [path.app] | --target path.app]'; exit 2 ;;
 esac
+(( $# == 0 )) || { print -u2 'Usage: dev.sh --watch'; exit 2; }
+
+# Watch mode shares the one-shot compiler, signing and verified replacement path.
+# A failed rebuild leaves the last working app running.
+source_digest() {
+  /usr/bin/find "$root/InputAwareness" "$root/InputAwarenessCaretHelper" \
+    -type f \( -name '*.swift' -o -name '*.plist' -o -name '*.icns' \) \
+    -exec /sbin/md5 {} + | LC_ALL=C /usr/bin/sort | /sbin/md5 -q
+}
+last="$(source_digest)"
+"$root/run_local.sh"
+print 'Watching input indicator and helper sources. Press Ctrl+C to stop watching.'
+while sleep 1; do
+  current="$(source_digest)"
+  if [[ "$current" != "$last" ]]; then
+    last="$current"
+    "$root/run_local.sh" || print -u2 'Rebuild failed.'
+  fi
+done

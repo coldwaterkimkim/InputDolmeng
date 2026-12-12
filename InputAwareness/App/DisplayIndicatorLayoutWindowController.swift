@@ -18,6 +18,8 @@ private final class DisplayIndicatorTokenView: NSView {
 
     private let numberLabel = NSTextField(labelWithString: "")
     private var dragOffset = CGPoint.zero
+    private var dragStart: CGPoint?
+    private var didDrag = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -51,21 +53,33 @@ private final class DisplayIndicatorTokenView: NSView {
         true
     }
 
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        // The number label and the rim are one drag target.
+        super.hitTest(point) == nil ? nil : self
+    }
+
     override func mouseDown(with event: NSEvent) {
         guard let superview else { return }
         let location = superview.convert(event.locationInWindow, from: nil)
+        dragStart = location
+        didDrag = false
         dragOffset = CGPoint(x: location.x - frame.midX, y: location.y - frame.midY)
-        onDragChanged?(indicatorID, CGPoint(x: location.x - dragOffset.x, y: location.y - dragOffset.y))
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard let superview else { return }
+        guard let superview, let dragStart else { return }
         let location = superview.convert(event.locationInWindow, from: nil)
+        guard didDrag || hypot(location.x - dragStart.x, location.y - dragStart.y) >= 2 else { return }
+        didDrag = true
         onDragChanged?(indicatorID, CGPoint(x: location.x - dragOffset.x, y: location.y - dragOffset.y))
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard let superview else { return }
+        defer {
+            dragStart = nil
+            didDrag = false
+        }
+        guard let superview, didDrag else { return }
         let location = superview.convert(event.locationInWindow, from: nil)
         onDragEnded?(indicatorID, CGPoint(x: location.x - dragOffset.x, y: location.y - dragOffset.y))
     }
@@ -81,9 +95,8 @@ final class DisplayIndicatorLayoutWindowController: NSWindowController, NSWindow
         static let tokenMaximumSize: CGFloat = 34
     }
 
-    private let settingsStore = SettingsStore.shared
+    private let settingsStore: SettingsStore
     private let currentSnapshotProvider: () -> InputSourceSnapshot
-    private let targetScreen: NSScreen
     private let targetScreenFrame: CGRect
     private var settingsObserver: NSObjectProtocol?
 
@@ -93,12 +106,16 @@ final class DisplayIndicatorLayoutWindowController: NSWindowController, NSWindow
     private var tokenViews: [String: DisplayIndicatorTokenView] = [:]
     private var previewScale: CGFloat = 1
 
-    init(targetScreen: NSScreen, currentSnapshotProvider: @escaping () -> InputSourceSnapshot) {
-        self.targetScreen = targetScreen
-        self.targetScreenFrame = targetScreen.frame
+    convenience init(targetScreen: NSScreen, currentSnapshotProvider: @escaping () -> InputSourceSnapshot) {
+        self.init(targetScreenFrame: targetScreen.frame, settingsStore: .shared, currentSnapshotProvider: currentSnapshotProvider)
+    }
+
+    init(targetScreenFrame: CGRect, settingsStore: SettingsStore, currentSnapshotProvider: @escaping () -> InputSourceSnapshot) {
+        self.targetScreenFrame = targetScreenFrame
+        self.settingsStore = settingsStore
         self.currentSnapshotProvider = currentSnapshotProvider
 
-        let previewSize = Self.makePreviewSize(for: targetScreen.frame.size)
+        let previewSize = Self.makePreviewSize(for: targetScreenFrame.size)
         let window = DisplayLayoutWindow(
             contentRect: NSRect(x: 0, y: 0, width: previewSize.width + 40, height: previewSize.height + 110),
             styleMask: [.titled, .closable],
@@ -132,15 +149,20 @@ final class DisplayIndicatorLayoutWindowController: NSWindowController, NSWindow
     func showWindowAndActivate() {
         guard let window else { return }
         NSApp.setActivationPolicy(.accessory)
-        NSRunningApplication.current.activate(options: [.activateIgnoringOtherApps])
+        NSApp.activateForSettings()
         showWindow(nil)
         window.makeKeyAndOrderFront(nil)
         window.orderFrontRegardless()
     }
 
     func windowWillClose(_ notification: Notification) {
+        settingsStore.flushPendingChanges()
         NSApp.setActivationPolicy(.accessory)
         onWindowWillClose?()
+    }
+
+    func inputSourceDidChange() {
+        syncFromSettings()
     }
 
     private func buildUI(previewSize: CGSize) {
@@ -195,8 +217,9 @@ final class DisplayIndicatorLayoutWindowController: NSWindowController, NSWindow
             forName: .inputAwarenessSettingsDidChange,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
-            self?.syncFromSettings()
+        ) { [weak self] notification in
+            guard let self, notification.object as? SettingsStore === self.settingsStore else { return }
+            self.syncFromSettings()
         }
     }
 
@@ -209,10 +232,10 @@ final class DisplayIndicatorLayoutWindowController: NSWindowController, NSWindow
         infoLabel.stringValue = "현재 마우스가 올라가 있는 디스플레이 기준 배치창이야. 원을 끌어서 위치를 바꾸면 바로 저장돼."
         syncTokenViews(indicators: indicators)
 
+        let metrics = currentLayoutMetrics()
         for (index, indicator) in indicators.enumerated() {
             guard let tokenView = tokenViews[indicator.id] else { continue }
             tokenView.configure(index: index + 1)
-            let metrics = currentLayoutMetrics()
             let previewOrigin = logicalPreviewOrigin(for: indicator, indicatorSize: metrics.indicatorSize)
             let tokenFrame = visualTokenFrame(
                 fromLogicalPreviewOrigin: previewOrigin,
@@ -240,6 +263,7 @@ final class DisplayIndicatorLayoutWindowController: NSWindowController, NSWindow
             }
             tokenView.onDragEnded = { [weak self] indicatorID, center in
                 self?.updateIndicator(indicatorID: indicatorID, previewCenter: center)
+                self?.settingsStore.flushPendingChanges()
             }
             previewCanvas.addSubview(tokenView)
             tokenViews[indicator.id] = tokenView
@@ -263,7 +287,12 @@ final class DisplayIndicatorLayoutWindowController: NSWindowController, NSWindow
             y: round(previewOrigin.y / max(previewScale, 0.0001))
         )
 
-        settingsStore.updateGlobal { global in
+        guard let current = settingsStore.settings.global.displayIndicators.first(where: { $0.id == indicatorID }) else { return }
+        let previous = logicalPreviewOrigin(for: current, indicatorSize: metrics.indicatorSize)
+        guard actualOrigin.x != round(previous.x / previewScale) ||
+              actualOrigin.y != round(previous.y / previewScale) else { return }
+
+        settingsStore.updatePlacementWhileDragging { global in
             guard let index = global.displayIndicators.firstIndex(where: { $0.id == indicatorID }) else { return }
             global.displayIndicators[index].originX = actualOrigin.x
             global.displayIndicators[index].originY = actualOrigin.y
@@ -328,6 +357,55 @@ final class DisplayIndicatorLayoutWindowController: NSWindowController, NSWindow
     @objc
     private func handleClose() {
         close()
+    }
+
+    static func newPlacement(
+        among indicators: [DisplayIndicatorPlacement], screenSize: CGSize, indicatorSize: CGSize
+    ) -> DisplayIndicatorPlacement {
+        let scale = max(0.0001, makePreviewSize(for: screenSize).width / max(1, screenSize.width))
+        let clearance = max(max(indicatorSize.width, indicatorSize.height), Constants.tokenMinimumSize / scale) + 4 / scale
+        // A large badge may not fit twice. Keep its two editor handles independently draggable.
+        let step = ceil(min(clearance, (Constants.tokenMaximumSize + 4) / scale))
+        let screens = NSScreen.screens.map { $0.frame.size }
+        let origins = indicators.map { indicator in
+            let reference = DisplayIndicatorGeometry.referenceScreenSize(
+                for: indicator, indicatorSize: indicatorSize, targetScreenSize: screenSize,
+                candidateScreenSizes: screens, allIndicators: indicators
+            )
+            return DisplayIndicatorGeometry.origin(
+                for: indicator, targetScreenSize: screenSize, indicatorSize: indicatorSize, referenceScreenSize: reference
+            )
+        }
+        let center = CGPoint(x: round((screenSize.width - indicatorSize.width) / 2),
+                             y: round((screenSize.height - indicatorSize.height) / 2))
+        var best = center
+        var bestDistance: CGFloat = -1
+        let limit = Int(ceil(max(center.x, center.y) / step))
+        // Search outward from the center. If the screen is crowded, prefer the largest remaining gap.
+        for ring in 0...max(0, limit) {
+            for y in -ring...ring {
+                for x in -ring...ring where max(abs(x), abs(y)) == ring {
+                    let candidate = CGPoint(x: center.x + CGFloat(x) * step,
+                                            y: center.y + CGFloat(y) * step)
+                    guard candidate.x >= 0, candidate.y >= 0,
+                          candidate.x + indicatorSize.width <= screenSize.width,
+                          candidate.y + indicatorSize.height <= screenSize.height else { continue }
+                    let distance = origins.reduce(CGFloat.infinity) { nearest, origin in
+                        min(nearest, max(abs(candidate.x - origin.x), abs(candidate.y - origin.y)))
+                    }
+                    if ring == 0 && distance >= clearance { return .centeredDefault() }
+                    if distance > bestDistance {
+                        best = candidate
+                        bestDistance = distance
+                    }
+                }
+            }
+            if bestDistance >= clearance { break }
+        }
+        return DisplayIndicatorPlacement(
+            originX: best.x, originY: best.y,
+            referenceScreenWidth: screenSize.width, referenceScreenHeight: screenSize.height
+        )
     }
 
     private static func makePreviewSize(for screenSize: CGSize) -> CGSize {

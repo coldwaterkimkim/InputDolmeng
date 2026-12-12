@@ -54,6 +54,7 @@ final class InputSourceMonitor {
     private(set) var currentSnapshot = InputSourceSnapshot.unknown
     private var isStarted = false
     private var workspaceActivationObserver: NSObjectProtocol?
+    private var activationID: UInt = 0
 
     func start() {
         guard !isStarted else { return }
@@ -75,12 +76,13 @@ final class InputSourceMonitor {
             self?.handleApplicationActivation()
         }
 
-        refreshCurrentSnapshot(notify: true)
+        refreshCurrentSnapshot(force: true)
     }
 
     func stop() {
         guard isStarted else { return }
         isStarted = false
+        activationID &+= 1
 
         CFNotificationCenterRemoveEveryObserver(
             CFNotificationCenterGetDistributedCenter(),
@@ -94,64 +96,67 @@ final class InputSourceMonitor {
 
     func handleInputSourceChanged() {
         DispatchQueue.main.async { [weak self] in
-            self?.refreshCurrentSnapshot(notify: true)
+            guard let self, self.isStarted else { return }
+            self.refreshCurrentSnapshot()
         }
     }
 
+    func refreshForCaretEntry() {
+        guard isStarted else { return }
+        refreshCurrentSnapshot()
+    }
+
     private func handleApplicationActivation() {
-        refreshCurrentSnapshot(notify: true)
+        activationID &+= 1
+        let id = activationID
+        refreshCurrentSnapshot()
 
         for delay in [0.12, 0.35] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                guard let self, self.isStarted else { return }
-                self.refreshCurrentSnapshot(notify: true)
+                guard let self, self.isStarted, self.activationID == id else { return }
+                self.refreshCurrentSnapshot()
             }
         }
     }
 
-    private func refreshCurrentSnapshot(notify: Bool) {
+    private func refreshCurrentSnapshot(force: Bool = false) {
         let snapshot = makeSnapshot()
-        guard snapshot != currentSnapshot else { return }
+        guard force || snapshot != currentSnapshot else { return }
         currentSnapshot = snapshot
-        if notify {
-            onSnapshotChange?(snapshot)
-        }
+        onSnapshotChange?(snapshot)
     }
 
     private func makeSnapshot() -> InputSourceSnapshot {
-        let source = TISCopyCurrentKeyboardInputSource().takeRetainedValue()
+        guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else { return .unknown }
 
         let sourceID = stringProperty(for: source, key: kTISPropertyInputSourceID) ?? "unknown"
         let localizedName = stringProperty(for: source, key: kTISPropertyLocalizedName) ?? sourceID
         let languages = arrayProperty(for: source, key: kTISPropertyInputSourceLanguages)
 
-        let state = classifyState(sourceID: sourceID, localizedName: localizedName, languages: languages)
+        let state = Self.classifyState(sourceID: sourceID, languages: languages)
         return InputSourceSnapshot(state: state, sourceID: sourceID, localizedName: localizedName, languages: languages)
     }
 
-    private func classifyState(sourceID: String, localizedName: String, languages: [String]) -> InputSourceState {
-        if let primaryLanguage = languages.first?.lowercased() {
-            if primaryLanguage.hasPrefix("ko") {
-                return .korean
-            }
-
-            if primaryLanguage.hasPrefix("en") {
-                return .english
-            }
+    static func classifyState(sourceID: String, languages: [String]) -> InputSourceState {
+        // A layout may advertise secondary languages. Use the primary BCP 47 subtag.
+        let primary = languages.first?.lowercased().split(whereSeparator: { $0 == "-" || $0 == "_" }).first
+        switch primary {
+        case "ko": return .korean
+        case "en": return .english
+        case nil, "und", "mul": break
+        default: return .unknown
         }
 
-        let normalizedID = sourceID.lowercased()
-        let normalizedName = localizedName.lowercased()
-
-        if normalizedID.contains("korean") || normalizedName.contains("korean") {
+        let id = sourceID.lowercased()
+        if id == "com.apple.inputmethod.korean" || id.hasPrefix("com.apple.inputmethod.korean.") {
             return .korean
         }
-
-        if normalizedID.contains("abc") || normalizedID.contains("us") || normalizedName == "abc" || normalizedName == "u.s." {
+        switch id {
+        case "com.apple.keylayout.abc", "com.apple.keylayout.us", "com.apple.keylayout.usinternational-pc":
             return .english
+        default:
+            return .unknown
         }
-
-        return .unknown
     }
 
     private func stringProperty(for source: TISInputSource, key: CFString) -> String? {

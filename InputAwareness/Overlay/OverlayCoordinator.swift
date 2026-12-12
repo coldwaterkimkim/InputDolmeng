@@ -129,6 +129,43 @@ private enum FullScreenSpaceDetector {
     }
 }
 
+/// Follow atomic file replacement as well as in-place edits. When the selected
+/// file disappears, watch its directory until the same name becomes available.
+final class IndicatorFileMonitor {
+    private let path: String
+    private let onChange: () -> Void
+    private var source: DispatchSourceFileSystemObject?
+
+    init(path: String, onChange: @escaping () -> Void) {
+        self.path = path
+        self.onChange = onChange
+        observe()
+    }
+
+    deinit { source?.cancel() }
+
+    private func observe() {
+        source?.cancel()
+        let file = open(path, O_EVTONLY | O_CLOEXEC)
+        let missing = file < 0
+        let fd = missing ? open((path as NSString).deletingLastPathComponent, O_EVTONLY | O_CLOEXEC) : file
+        guard fd >= 0 else { source = nil; return }
+
+        let next = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd, eventMask: [.write, .extend, .rename, .delete, .attrib, .revoke], queue: .main
+        )
+        next.setCancelHandler { close(fd) }
+        next.setEventHandler { [weak self] in
+            guard let self else { return }
+            if missing && !FileManager.default.fileExists(atPath: self.path) { return }
+            self.observe()
+            self.onChange()
+        }
+        source = next
+        next.resume()
+    }
+}
+
 final class OverlayCoordinator {
     private struct ScreenEntry {
         let screen: NSScreen
@@ -145,24 +182,34 @@ final class OverlayCoordinator {
 
     private var appSettings = AppSettings.makeDefaults()
     private var displayPanels: [PanelKey: OverlayPanel] = [:]
+    private var caretPanel: OverlayPanel?
+    private var caretDisplayID: CGDirectDisplayID?
+    private var quartzCaretRect: CGRect?
     private var currentSnapshot = InputSourceSnapshot.unknown
     private var currentResolvedSettings = AppSettings.makeDefaults().resolvedIndicatorSettings(for: .unknown)
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
+    private var imageMonitors: [String: IndicatorFileMonitor] = [:]
+    private var settledEnvironmentCheck: DispatchWorkItem?
     private var isDockIndicatorVisible = true
     private var isDisplayIndicatorEditingEnabled = false
     private var isFullScreenSuppressed = false
     private var screenEntries: [ScreenEntry] = []
 
     func start() {
+        guard observers.isEmpty else { return }
         refreshScreenEntries()
         addObserver(center: NotificationCenter.default, name: NSApplication.didChangeScreenParametersNotification)
         addObserver(center: NSWorkspace.shared.notificationCenter, name: NSWorkspace.activeSpaceDidChangeNotification)
         addObserver(center: NSWorkspace.shared.notificationCenter, name: NSWorkspace.didActivateApplicationNotification)
+        updateImageMonitors()
         refreshFullScreenSuppression()
         positionDisplayIndicators()
     }
 
     func stop() {
+        settledEnvironmentCheck?.cancel()
+        settledEnvironmentCheck = nil
+        imageMonitors.removeAll()
         for (center, observer) in observers {
             center.removeObserver(observer)
         }
@@ -173,37 +220,35 @@ final class OverlayCoordinator {
     }
 
     func apply(settings: AppSettings) {
+        let placementChanged = appSettings.global.placementMode != settings.global.placementMode
         appSettings = settings
-        let previousResolvedSettings = currentResolvedSettings
-        refreshResolvedSettings()
-
-        if previousResolvedSettings != currentResolvedSettings {
-            for panel in displayPanels.values {
-                panel.updateResolvedSettings(currentResolvedSettings)
-            }
+        if placementChanged {
+            settledEnvironmentCheck?.cancel()
+            settledEnvironmentCheck = nil
+            teardownPanels()
+            refreshFullScreenSuppression()
         }
-
-        syncDisplayPanelIDs()
+        updateImageMonitors()
+        refreshResolvedSettings()
         positionDisplayIndicators()
     }
 
     func updateInputSource(_ snapshot: InputSourceSnapshot) {
         currentSnapshot = snapshot
-        let previousResolvedSettings = currentResolvedSettings
         refreshResolvedSettings()
-
-        if previousResolvedSettings != currentResolvedSettings {
-            for panel in displayPanels.values {
-                panel.updateResolvedSettings(currentResolvedSettings)
-            }
-        }
-
         positionDisplayIndicators()
+    }
+
+    func updateCaret(_ quartzRect: CGRect?) {
+        guard appSettings.global.placementMode == .followCaret, quartzCaretRect != quartzRect else { return }
+        quartzCaretRect = quartzRect
+        positionCaretIndicator()
     }
 
     func setDockIndicatorVisible(_ isVisible: Bool) {
         guard isDockIndicatorVisible != isVisible else { return }
         isDockIndicatorVisible = isVisible
+        guard appSettings.global.placementMode == .fixed else { return }
         positionDisplayIndicators()
     }
 
@@ -212,7 +257,6 @@ final class OverlayCoordinator {
         if isEnabled {
             isDockIndicatorVisible = true
         }
-        updateDisplayInteraction()
         positionDisplayIndicators()
     }
 
@@ -228,16 +272,45 @@ final class OverlayCoordinator {
         refreshFullScreenSuppression()
         positionDisplayIndicators()
 
-        // Full-screen attributes can settle just after the Space transition notification.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            guard let self else { return }
+        // Only the latest transition needs the delayed full-screen check.
+        settledEnvironmentCheck?.cancel()
+        guard appSettings.global.placementMode == .fixed else { return }
+        let check = DispatchWorkItem { [weak self] in
+            guard let self, !self.observers.isEmpty else { return }
+            self.settledEnvironmentCheck = nil
+            let wasSuppressed = self.isFullScreenSuppressed
             self.refreshFullScreenSuppression()
-            self.positionDisplayIndicators()
+            if self.isFullScreenSuppressed != wasSuppressed { self.positionDisplayIndicators() }
+        }
+        settledEnvironmentCheck = check
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: check)
+    }
+
+    private func updateImageMonitors() {
+        guard !observers.isEmpty else { return }
+        let global = appSettings.global
+        guard global.showsDockIndicator || (global.placementMode == .fixed && global.alwaysShowsDockIndicator) else {
+            imageMonitors.removeAll()
+            return
+        }
+        // Keep at most one subscription per configured source, independent of
+        // panel count. Input-source changes and caret motion do not reopen files.
+        let paths = Set(InputSourceState.allCases.compactMap { source -> String? in
+            let settings = appSettings.resolvedIndicatorSettings(for: source)
+            return settings.shouldDisplay && settings.style == .customImage ? settings.customImagePath : nil
+        })
+        imageMonitors = imageMonitors.filter { paths.contains($0.key) }
+        for path in paths where imageMonitors[path] == nil {
+            imageMonitors[path] = IndicatorFileMonitor(path: path) { [weak self] in
+                guard let self, self.currentResolvedSettings.customImagePath == path,
+                      self.currentResolvedSettings.style == .customImage else { return }
+                self.positionDisplayIndicators()
+            }
         }
     }
 
     private func refreshFullScreenSuppression() {
-        isFullScreenSuppressed = FullScreenSpaceDetector.isFullScreenWindowVisible()
+        isFullScreenSuppressed = appSettings.global.placementMode == .fixed && FullScreenSpaceDetector.isFullScreenWindowVisible()
     }
 
     private func refreshScreenEntries() {
@@ -250,6 +323,10 @@ final class OverlayCoordinator {
     private func teardownPanels() {
         displayPanels.values.forEach { $0.close() }
         displayPanels.removeAll()
+        caretPanel?.close()
+        caretPanel = nil
+        caretDisplayID = nil
+        quartzCaretRect = nil
     }
 
     private func syncDisplayPanelIDs() {
@@ -268,6 +345,12 @@ final class OverlayCoordinator {
             refreshScreenEntries()
         }
 
+        if appSettings.global.placementMode == .followCaret {
+            caretDisplayID = nil
+            positionCaretIndicator()
+            return
+        }
+
         syncDisplayPanelIDs()
 
         guard shouldShowDisplayIndicators else {
@@ -281,27 +364,53 @@ final class OverlayCoordinator {
         }
 
         let interactive = isDisplayIndicatorEditingEnabled
-        let renderedSettings = settingsForRendering(on: referenceScreen)
-        let indicatorSize = HaloView.visualSize(for: renderedSettings)
+        let rendering = HaloView.Rendering(currentResolvedSettings)
+        let indicatorSize = rendering.fitted(in: referenceScreen.frame.size).visualSize
 
         if persistInferredLegacyReferenceSizeIfNeeded(indicatorSize: indicatorSize) {
             return
         }
 
         for entry in screenEntries {
-            let renderedSettings = settingsForRendering(on: entry.screen)
+            let fitted = rendering.fitted(in: entry.screen.frame.size)
 
             for indicator in appSettings.global.displayIndicators {
                 let key = PanelKey(displayID: entry.displayID, indicatorID: indicator.id)
                 let panel = ensureDisplayPanel(key: key)
-                panel.updateResolvedSettings(renderedSettings)
+                panel.updateRendering(fitted)
                 panel.setInteractive(interactive)
                 panel.move(
-                    to: displayIndicatorCenter(for: indicator, in: entry.screen, settings: renderedSettings),
+                    to: displayIndicatorCenter(for: indicator, in: entry.screen, indicatorSize: fitted.visualSize),
                     on: entry.screen
                 )
             }
         }
+    }
+
+    private func positionCaretIndicator() {
+        guard currentResolvedSettings.shouldDisplay, appSettings.global.showsDockIndicator,
+              let rect = quartzCaretRect, let primaryScreen = screenEntries.first?.screen else {
+            caretPanel?.hide()
+            return
+        }
+
+        // Accessibility coordinates grow down from the primary display's top-left;
+        // AppKit points grow up from its bottom-left, including on secondary displays.
+        let caret = CGRect(x: rect.minX, y: primaryScreen.frame.maxY - rect.maxY,
+                           width: rect.width, height: rect.height)
+        let midpoint = CGPoint(x: caret.midX, y: caret.midY)
+        guard let entry = screenEntries.first(where: { NSMouseInRect(midpoint, $0.screen.frame, false) }) else {
+            caretPanel?.hide()
+            return
+        }
+
+        let panel = caretPanel ?? OverlayPanel(joinsFullScreenSpaces: true)
+        if caretDisplayID != entry.displayID {
+            panel.updateRendering(rendering(on: entry.screen))
+            caretPanel = panel
+            caretDisplayID = entry.displayID
+        }
+        panel.followCaret(caret, on: entry.screen)
     }
 
     private func persistInferredLegacyReferenceSizeIfNeeded(indicatorSize: CGSize) -> Bool {
@@ -324,13 +433,6 @@ final class OverlayCoordinator {
         for panel in displayPanels.values {
             panel.setInteractive(false)
             panel.hide()
-        }
-    }
-
-    private func updateDisplayInteraction() {
-        let interactive = isDisplayIndicatorEditingEnabled && shouldShowDisplayIndicators
-        for panel in displayPanels.values {
-            panel.setInteractive(interactive)
         }
     }
 
@@ -366,7 +468,6 @@ final class OverlayCoordinator {
         }
 
         let panel = OverlayPanel()
-        panel.updateResolvedSettings(currentResolvedSettings)
         panel.onHaloDragged = { [weak self] centerPoint in
             self?.handleDisplayHaloDragged(indicatorID: key.indicatorID, centerPoint: centerPoint)
         }
@@ -386,9 +487,8 @@ final class OverlayCoordinator {
     private func displayIndicatorCenter(
         for indicator: DisplayIndicatorPlacement,
         in screen: NSScreen,
-        settings: ResolvedIndicatorSettings
+        indicatorSize: CGSize
     ) -> CGPoint {
-        let indicatorSize = HaloView.visualSize(for: settings)
         let origin = displayIndicatorOrigin(for: indicator, in: screen, indicatorSize: indicatorSize)
 
         return CGPoint(
@@ -430,7 +530,7 @@ final class OverlayCoordinator {
     }
 
     private func displayIndicatorOrigin(from centerPoint: CGPoint, in screen: NSScreen) -> CGPoint {
-        let indicatorSize = HaloView.visualSize(for: settingsForRendering(on: screen))
+        let indicatorSize = rendering(on: screen).visualSize
         let halfWidth = indicatorSize.width / 2
         let halfHeight = indicatorSize.height / 2
         let maxX = max(0, screen.frame.width - indicatorSize.width)
@@ -447,7 +547,7 @@ final class OverlayCoordinator {
         )
     }
 
-    private func settingsForRendering(on screen: NSScreen) -> ResolvedIndicatorSettings {
-        HaloView.settings(currentResolvedSettings, fittingIn: screen.frame.size)
+    private func rendering(on screen: NSScreen) -> HaloView.Rendering {
+        HaloView.Rendering(currentResolvedSettings).fitted(in: screen.frame.size)
     }
 }

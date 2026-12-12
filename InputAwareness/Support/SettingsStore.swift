@@ -14,13 +14,8 @@ final class SettingsStore {
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
 
-    private(set) var settings: AppSettings {
-        didSet {
-            guard oldValue != settings else { return }
-            persist(settings)
-            notifyObservers()
-        }
-    }
+    private(set) var settings: AppSettings
+    private var saveTimer: Timer?
 
     init(userDefaults: UserDefaults = .standard, storageKey: String = "InputAwareness.settings") {
         self.userDefaults = userDefaults
@@ -38,20 +33,24 @@ final class SettingsStore {
     }
 
     func reload() {
-        settings = Self.normalize(Self.load(
+        flushPendingChanges()
+        let loaded = Self.normalize(Self.load(
             from: userDefaults,
             storageKey: storageKey,
             decoder: decoder
         ) ?? AppSettings.makeDefaults())
+        guard loaded != settings else { return }
+        settings = loaded
+        notifyObservers()
     }
 
     func resetToDefaults() {
-        settings = Self.normalize(AppSettings.makeDefaults())
+        replace(with: AppSettings.makeDefaults())
     }
 
     @discardableResult
     func replace(with newSettings: AppSettings) -> AppSettings {
-        settings = Self.normalize(newSettings)
+        apply(newSettings)
         return settings
     }
 
@@ -59,8 +58,7 @@ final class SettingsStore {
     func update(_ mutate: (inout AppSettings) -> Void) -> AppSettings {
         var draft = settings
         mutate(&draft)
-        settings = Self.normalize(draft)
-        return settings
+        return replace(with: draft)
     }
 
     @discardableResult
@@ -70,19 +68,50 @@ final class SettingsStore {
         }
     }
 
+    /// Keep the preview live. Mouse-up flushes immediately, and a short idle
+    /// deadline covers drags that end without a mouse-up event in the window.
+    func updatePlacementWhileDragging(_ mutate: (inout GlobalIndicatorSettings) -> Void) {
+        var draft = settings
+        mutate(&draft.global)
+        apply(draft, dragging: true)
+    }
+
+    func flushPendingChanges() {
+        guard let saveTimer else { return }
+        saveTimer.invalidate()
+        self.saveTimer = nil
+        persist(settings)
+    }
+
+    private func apply(_ draft: AppSettings, dragging: Bool = false) {
+        let next = Self.normalize(draft)
+        guard next != settings else { return }
+        settings = next
+        if dragging {
+            let delay = 0.15
+            if let saveTimer {
+                saveTimer.fireDate = Date(timeIntervalSinceNow: delay)
+            } else {
+                let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+                    self?.flushPendingChanges()
+                }
+                saveTimer = timer
+                RunLoop.main.add(timer, forMode: .common)
+            }
+        } else {
+            saveTimer?.invalidate()
+            saveTimer = nil
+            persist(settings)
+        }
+        notifyObservers()
+    }
+
     @discardableResult
     func updateOverride(for source: InputSourceState, _ mutate: (inout SourceIndicatorOverride) -> Void) -> AppSettings {
         update { settings in
             var override = settings.perSource[source]
             mutate(&override)
             settings.perSource[source] = override
-        }
-    }
-
-    @discardableResult
-    func setOverrideEnabled(_ isEnabled: Bool, for source: InputSourceState) -> AppSettings {
-        updateOverride(for: source) { override in
-            override.isOverrideEnabled = isEnabled
         }
     }
 

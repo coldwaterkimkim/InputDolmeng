@@ -17,11 +17,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let settingsStore = SettingsStore.shared
     private lazy var userActivityMonitor = UserActivityMonitor()
     private lazy var overlayCoordinator = OverlayCoordinator()
+    private lazy var caretMonitor = CaretMonitor()
+    private let caretHelper = CaretHelperBridge()
     private let statusItemController = StatusItemController()
     private let alwaysShowHotKeyMonitor = GlobalHotKeyMonitor()
     private var controlPanelController: ControlPanelController?
     private var displayIndicatorLayoutWindowController: DisplayIndicatorLayoutWindowController?
     private var dockIndicatorIdleTimer: Timer?
+    private var caretIsVisible = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -29,9 +32,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             statusOnly: statusOnlyMode,
             isVisible: settingsStore.settings.global.showsMenuBarIcon
         )
-        if !statusOnlyMode {
-            configureAlwaysShowHotKey(settingsStore.settings.global.alwaysShowToggleShortcut)
+        alwaysShowHotKeyMonitor.onHotKey = { [weak self] in
+            self?.toggleAlwaysShowIndicator()
         }
+        if !statusOnlyMode { configureAlwaysShowHotKey(settingsStore.settings.global) }
         if shouldOpenSettingsOnLaunch {
             showSettings()
         }
@@ -44,16 +48,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         settingsStore.onChange = { [weak self] settings in
-            self?.statusItemController.setVisible(settings.global.showsMenuBarIcon)
-            guard self?.statusOnlyMode == false else { return }
-            self?.configureAlwaysShowHotKey(settings.global.alwaysShowToggleShortcut)
-            self?.overlayCoordinator.apply(settings: settings)
-            if settings.global.alwaysShowsDockIndicator || settings.global.showsDockIndicator {
-                self?.handleUserActivity()
-            } else {
-                self?.refreshDockIndicatorVisibility(forceVisible: false)
+            guard let self else { return }
+            self.statusItemController.setVisible(settings.global.showsMenuBarIcon)
+            guard !self.statusOnlyMode else { return }
+            if settings.global.placementMode == .followCaret {
+                self.displayIndicatorLayoutWindowController?.close()
             }
-            self?.refreshPointerMonitoring()
+            self.configureAlwaysShowHotKey(settings.global)
+            self.overlayCoordinator.apply(settings: settings)
+            self.handleUserActivity()
+            self.refreshMonitoring()
         }
 
         inputSourceMonitor.onSnapshotChange = { [weak self] snapshot in
@@ -61,18 +65,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if !self.statusOnlyMode {
                 self.overlayCoordinator.updateInputSource(snapshot)
                 self.handleUserActivity()
-                self.refreshPointerMonitoring()
+                self.refreshMonitoring()
             }
             self.statusItemController.update(snapshot: snapshot)
             self.controlPanelController?.update(snapshot: snapshot)
+            self.displayIndicatorLayoutWindowController?.inputSourceDidChange()
         }
 
-        userActivityMonitor.onActivity = { [weak self] in
-            guard let self, !self.statusOnlyMode else { return }
-            self.handleUserActivity()
+        caretMonitor.onCaretChange = { [weak self] rect in
+            guard let self else { return }
+            let entering = !self.caretIsVisible && rect != nil
+            self.caretIsVisible = rect != nil
+            if entering {
+                // A per-document input source can switch after app activation.
+                // Refresh once when the badge becomes visible.
+                self.inputSourceMonitor.refreshForCaretEntry()
+                // A hidden language can stop the monitor in the callback above.
+                guard self.caretIsVisible else { return }
+            }
+            self.overlayCoordinator.updateCaret(rect)
         }
-        userActivityMonitor.onKeyboardMonitoringAvailabilityChanged = { _ in
-            // No UI sync needed yet; this keeps the hook available when authorization changes.
+        caretHelper.onCaretChange = { [weak self] bundleID, frame, sampleTime in
+            let quartz = frame.flatMap { frame in
+                NSScreen.screens.first.map { screen in
+                    CGRect(x: frame.minX, y: screen.frame.maxY - frame.maxY,
+                           width: frame.width, height: frame.height)
+                }
+            }
+            self?.caretMonitor.updateSupplementalCaret(bundleID: bundleID, quartzRect: quartz,
+                                                       sampledAtUptime: sampleTime)
+        }
+        caretHelper.onStateChange = { [weak self] state in
+            self?.controlPanelController?.updateCaretHelper(state)
+        }
+        userActivityMonitor.onActivity = { [weak self] in
+            self?.handleUserActivity()
         }
         overlayCoordinator.onDisplayIndicatorOriginChange = { [weak self] indicatorID, origin, screenSize in
             self?.settingsStore.updateGlobal { global in
@@ -102,12 +129,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidBecomeActive(_ notification: Notification) {
         guard !statusOnlyMode else { return }
-        userActivityMonitor.refreshKeyboardMonitoring(promptIfNeeded: false)
+        userActivityMonitor.refreshKeyboardMonitoring()
+        refreshMonitoring()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        settingsStore.flushPendingChanges()
         if !statusOnlyMode {
             userActivityMonitor.stop()
+            caretHelper.stop()
+            caretMonitor.stop()
             dockIndicatorIdleTimer?.invalidate()
             dockIndicatorIdleTimer = nil
             displayIndicatorLayoutWindowController?.close()
@@ -132,16 +163,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             overlayCoordinator.start()
         }
 
+        // start delivers an initial snapshot through the same path as later switches.
         inputSourceMonitor.start()
-
-        let initialSnapshot = inputSourceMonitor.currentSnapshot
-        if !statusOnlyMode {
-            overlayCoordinator.updateInputSource(initialSnapshot)
-            handleUserActivity()
-            refreshPointerMonitoring()
-        }
-        statusItemController.update(snapshot: initialSnapshot)
-        controlPanelController?.update(snapshot: initialSnapshot)
     }
 
     private func makeControlPanelController() -> ControlPanelController {
@@ -150,15 +173,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let controller = ControlPanelController()
+        controller.update(snapshot: inputSourceMonitor.currentSnapshot)
+        controller.onRegisterShortcut = { [weak self] shortcut in
+            guard let self, !self.statusOnlyMode,
+                  self.settingsStore.settings.global.placementMode == .fixed else { return false }
+            let registered = self.alwaysShowHotKeyMonitor.start(shortcut: shortcut)
+            if registered { self.controlPanelController?.updateShortcutAvailability(true) }
+            return registered
+        }
+        controller.updateShortcutAvailability(statusOnlyMode || alwaysShowHotKeyMonitor.isAvailable)
         controller.onQuit = {
             NSApp.terminate(nil)
         }
         controller.onOpenDisplayIndicatorLayout = { [weak self] in
             self?.openDisplayIndicatorLayoutWindow()
         }
-        controller.onRequestKeyboardAccess = { [weak self] in
-            self?.userActivityMonitor.requestKeyboardMonitoringAccess()
+        controller.onRequestAccessibilityAccess = { [weak self] in
+            self?.userActivityMonitor.requestAccessibilityAccess()
         }
+        controller.onSelectFollowCaret = { [weak self] in
+            self?.userActivityMonitor.offerAccessibilityAccessOnce()
+        }
+        controller.onInstallCaretHelper = { [weak self] in
+            guard let self, self.settingsStore.settings.global.placementMode == .followCaret else { return }
+            self.caretHelper.installAndStart()
+        }
+        controller.updateCaretHelper(caretHelper.state)
         controller.onWindowWillClose = { [weak self, weak controller] in
             guard let self else { return }
             if self.controlPanelController === controller {
@@ -179,6 +219,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func openDisplayIndicatorLayoutWindow() {
+        guard settingsStore.settings.global.placementMode == .fixed else { return }
         let location = NSEvent.mouseLocation
         let targetScreen = NSScreen.screens.first(where: { $0.frame.contains(location) })
             ?? NSScreen.main
@@ -203,24 +244,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.showWindowAndActivate()
     }
 
-    private func refreshPointerMonitoring() {
+    private func refreshMonitoring() {
         guard !statusOnlyMode else { return }
 
         let settings = settingsStore.settings
         let shouldDisplay = settings
             .resolvedIndicatorSettings(for: inputSourceMonitor.currentSnapshot.state)
             .shouldDisplay
-        let shouldMonitorActivity = shouldDisplay
-            && settings.global.showsDockIndicator
-            && !settings.global.alwaysShowsDockIndicator
+        if settings.global.placementMode == .followCaret, shouldDisplay, settings.global.showsDockIndicator {
+            caretMonitor.start()
+            if AXIsProcessTrusted() { caretHelper.start() } else { caretHelper.stop() }
+        } else {
+            caretHelper.stop()
+            caretMonitor.stop()
+            overlayCoordinator.updateCaret(nil)
+        }
 
-        if shouldMonitorActivity {
-            if !userActivityMonitor.isRunning {
-                userActivityMonitor.start(monitorsKeyboardActivity: true)
-            } else {
-                userActivityMonitor.update(monitorsKeyboardActivity: true, promptIfNeeded: false)
-            }
-        } else if userActivityMonitor.isRunning {
+        if settings.global.placementMode == .fixed, shouldDisplay,
+           settings.global.showsDockIndicator, !settings.global.alwaysShowsDockIndicator,
+           settings.global.dockIndicatorIdleSeconds > 0 {
+            userActivityMonitor.start()
+        } else {
             userActivityMonitor.stop()
         }
     }
@@ -228,29 +272,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func handleUserActivity() {
         let global = settingsStore.settings.global
 
-        guard global.showsDockIndicator || global.alwaysShowsDockIndicator else {
+        guard global.placementMode == .fixed, global.showsDockIndicator,
+              global.masterEnabled else {
             dockIndicatorIdleTimer?.invalidate()
             dockIndicatorIdleTimer = nil
+            refreshDockIndicatorVisibility(forceVisible: false)
             return
         }
 
         refreshDockIndicatorVisibility(forceVisible: true)
 
-        dockIndicatorIdleTimer?.invalidate()
-        guard !global.alwaysShowsDockIndicator else {
-            dockIndicatorIdleTimer = nil
-            return
-        }
-
         let idleDelay = global.dockIndicatorIdleSeconds
-        guard idleDelay > 0 else {
+        guard !global.alwaysShowsDockIndicator, idleDelay > 0 else {
+            dockIndicatorIdleTimer?.invalidate()
             dockIndicatorIdleTimer = nil
             return
         }
 
-        dockIndicatorIdleTimer = Timer.scheduledTimer(withTimeInterval: idleDelay, repeats: false) { [weak self] _ in
+        if let timer = dockIndicatorIdleTimer {
+            timer.fireDate = Date(timeIntervalSinceNow: idleDelay)
+            return
+        }
+        let timer = Timer(timeInterval: idleDelay, repeats: false) { [weak self] _ in
+            self?.dockIndicatorIdleTimer = nil
             self?.refreshDockIndicatorVisibility(forceVisible: false)
         }
+        dockIndicatorIdleTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     private func refreshDockIndicatorVisibility(forceVisible: Bool? = nil) {
@@ -262,15 +310,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         overlayCoordinator.setDockIndicatorVisible(shouldShow)
     }
 
-    private func configureAlwaysShowHotKey(_ shortcut: KeyboardShortcut) {
-        alwaysShowHotKeyMonitor.onHotKey = { [weak self] in
-            self?.toggleAlwaysShowIndicator()
+    private func configureAlwaysShowHotKey(_ global: GlobalIndicatorSettings) {
+        guard global.placementMode == .fixed else {
+            alwaysShowHotKeyMonitor.stop()
+            return
         }
-        alwaysShowHotKeyMonitor.start(shortcut: shortcut)
+        guard alwaysShowHotKeyMonitor.lastRequested != global.alwaysShowToggleShortcut else { return }
+        let available = alwaysShowHotKeyMonitor.start(shortcut: global.alwaysShowToggleShortcut)
+        controlPanelController?.updateShortcutAvailability(available)
     }
 
     private func toggleAlwaysShowIndicator() {
-        guard !statusOnlyMode else { return }
+        guard !statusOnlyMode, settingsStore.settings.global.placementMode == .fixed else { return }
         settingsStore.updateGlobal { global in
             global.alwaysShowsDockIndicator.toggle()
             if global.alwaysShowsDockIndicator {
@@ -280,22 +331,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-private final class GlobalHotKeyMonitor {
+final class GlobalHotKeyMonitor {
     var onHotKey: (() -> Void)?
 
     private let signature = OSType(0x49415348) // IASH
-    private let hotKeyID = UInt32(1)
+    private var hotKeyID: UInt32 = 0
     private var hotKeyRef: EventHotKeyRef?
     private var eventHandler: EventHandlerRef?
-    private var registeredShortcut: KeyboardShortcut?
+    private(set) var registeredShortcut: KeyboardShortcut?
+    private(set) var lastRequested: KeyboardShortcut?
+    var isAvailable: Bool { lastRequested == registeredShortcut }
 
-    func start(shortcut: KeyboardShortcut) {
+    @discardableResult
+    func start(shortcut: KeyboardShortcut) -> Bool {
+        guard shortcut.isValid else { return false }
+        let candidate = shortcut.normalized()
+        if registeredShortcut == nil { lastRequested = candidate }
+        if registeredShortcut == candidate { return true }
         installHandlerIfNeeded()
-        register(shortcut: shortcut)
+        guard eventHandler != nil else { return false }
+
+        // Keep the working binding until Carbon has accepted the replacement.
+        let newID = hotKeyID &+ 1
+        var replacement: EventHotKeyRef?
+        let status = RegisterEventHotKey(
+            candidate.keyCode, candidate.modifiers,
+            EventHotKeyID(signature: signature, id: newID),
+            GetApplicationEventTarget(), UInt32(kEventHotKeyExclusive), &replacement
+        )
+        guard status == noErr, let replacement else { return false }
+        if let hotKeyRef, UnregisterEventHotKey(hotKeyRef) != noErr {
+            UnregisterEventHotKey(replacement)
+            return false
+        }
+        hotKeyRef = replacement
+        hotKeyID = newID
+        registeredShortcut = candidate
+        lastRequested = candidate
+        return true
     }
 
     func stop() {
-        unregister()
+        if let hotKeyRef { UnregisterEventHotKey(hotKeyRef) }
+        hotKeyRef = nil
+        registeredShortcut = nil
+        lastRequested = nil
 
         if let eventHandler {
             RemoveEventHandler(eventHandler)
@@ -329,35 +409,6 @@ private final class GlobalHotKeyMonitor {
         )
     }
 
-    private func register(shortcut: KeyboardShortcut) {
-        guard shortcut.isValid else { return }
-        guard registeredShortcut != shortcut else { return }
-
-        unregister()
-
-        let hotKeyID = EventHotKeyID(signature: signature, id: self.hotKeyID)
-        let status = RegisterEventHotKey(
-            shortcut.keyCode,
-            shortcut.modifiers,
-            hotKeyID,
-            GetApplicationEventTarget(),
-            0,
-            &hotKeyRef
-        )
-
-        if status == noErr {
-            registeredShortcut = shortcut
-        }
-    }
-
-    private func unregister() {
-        if let hotKeyRef {
-            UnregisterEventHotKey(hotKeyRef)
-            self.hotKeyRef = nil
-        }
-        registeredShortcut = nil
-    }
-
     private func handleHotKeyEvent(_ event: EventRef) -> OSStatus {
         var hotKeyID = EventHotKeyID()
         let status = GetEventParameter(
@@ -375,11 +426,12 @@ private final class GlobalHotKeyMonitor {
             hotKeyID.signature == signature,
             hotKeyID.id == self.hotKeyID
         else {
-            return noErr
+            return OSStatus(eventNotHandledErr)
         }
 
         DispatchQueue.main.async { [weak self] in
-            self?.onHotKey?()
+            guard let self, self.hotKeyRef != nil, self.hotKeyID == hotKeyID.id else { return }
+            self.onHotKey?()
         }
         return noErr
     }

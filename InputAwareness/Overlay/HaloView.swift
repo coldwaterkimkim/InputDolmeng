@@ -1,23 +1,80 @@
 import AppKit
 
-final class HaloView: NSView {
-    private struct CachedImage {
-        let path: String
-        let image: CGImage?
+/// Main-thread cache shared by geometry queries, fixed panels and the caret panel.
+/// The tiny recency list has hard limits, including for invalid files.
+final class IndicatorImageCache {
+    static let shared = IndicatorImageCache()
+
+    private struct Stamp: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let modifiedSeconds: time_t
+        let modifiedNanoseconds: Int
+        let changedSeconds: time_t
+        let changedNanoseconds: Int
+
+        init?(_ path: String) {
+            var info = stat()
+            guard stat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+            device = info.st_dev
+            inode = info.st_ino
+            size = info.st_size
+            modifiedSeconds = info.st_mtimespec.tv_sec
+            modifiedNanoseconds = info.st_mtimespec.tv_nsec
+            changedSeconds = info.st_ctimespec.tv_sec
+            changedNanoseconds = info.st_ctimespec.tv_nsec
+        }
     }
 
-    private struct SizeMetrics {
+    private struct Entry {
+        let path: String
+        let stamp: Stamp
+        let png: IndicatorPNG?
+    }
+
+    private let byteLimit: Int
+    private let countLimit: Int
+    private var entries: [Entry] = []
+    private var bytes = 0
+
+    init(byteLimit: Int = 32 * 1024 * 1024, countLimit: Int = 12) {
+        self.byteLimit = byteLimit
+        self.countLimit = countLimit
+    }
+
+    func image(at path: String) -> CGImage? {
+        let stamp = Stamp(path)
+        if let index = entries.lastIndex(where: { $0.path == path }) {
+            let old = entries.remove(at: index)
+            if old.stamp == stamp {
+                entries.append(old)
+                return old.png?.image
+            }
+            bytes -= old.png?.byteCount ?? 0
+        }
+        guard let stamp, let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
+        let png = try? IndicatorPNG(data: data)
+        let cost = png?.byteCount ?? 0
+        if cost <= byteLimit, countLimit > 0 {
+            while entries.count >= countLimit || bytes + cost > byteLimit {
+                bytes -= entries.removeFirst().png?.byteCount ?? 0
+            }
+            entries.append(Entry(path: path, stamp: stamp, png: png))
+            bytes += cost
+        }
+        return png?.image
+    }
+}
+
+final class HaloView: NSView {
+    fileprivate struct SizeMetrics {
         let visualSize: CGSize
         let preferredSize: CGSize
         let padding: CGFloat
     }
 
-    private struct PreferredSizeCacheEntry {
-        let key: String
-        let metrics: SizeMetrics
-    }
-
-    private enum RenderMode {
+    fileprivate enum RenderMode {
         case none
         case shape(IndicatorStyle)
         case image(CGImage)
@@ -42,20 +99,20 @@ final class HaloView: NSView {
     private var currentColor = NSColor.systemGray
     private var currentOpacity: CGFloat = 1.0
     private var currentSize: CGFloat = 18
-    private var currentPreferredSize: CGSize = CGSize(width: 18, height: 18)
-    private var lastAppliedSettings: ResolvedIndicatorSettings?
-    private var cachedImage: CachedImage?
+    private var currentMetrics = SizeMetrics(visualSize: .zero, preferredSize: .zero, padding: 0)
+    private var lastRendering: Rendering?
     private var dragAnchorOffset = CGPoint.zero
-
-    private static var preferredSizeCache: PreferredSizeCacheEntry?
 
     var isInteractive = false
     var onDragChanged: ((CGPoint) -> Void)?
     var onDragEnded: ((CGPoint) -> Void)?
 
     var preferredSize: CGSize {
-        currentPreferredSize
+        currentMetrics.preferredSize
     }
+
+    var visualSize: CGSize { currentMetrics.visualSize }
+    var renderingPadding: CGFloat { currentMetrics.padding }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -126,20 +183,23 @@ final class HaloView: NSView {
     }
 
     func apply(settings: ResolvedIndicatorSettings) {
-        if lastAppliedSettings == settings {
-            return
-        }
+        apply(Rendering(settings))
+    }
+
+    func apply(_ rendering: Rendering) {
+        guard lastRendering != rendering else { return }
+        let settings = rendering.settings
 
         let previousStyle = currentStyle
-        let previousSize = currentPreferredSize
+        let previousSize = preferredSize
 
         currentColor = settings.color.nsColor
         currentOpacity = max(0, min(CGFloat(settings.opacity), 1))
-        currentRenderMode = makeRenderMode(for: settings)
-        currentStyle = resolvedStyle(for: currentRenderMode)
-        currentSize = clampedSize(for: settings.size, style: currentStyle)
-        currentPreferredSize = Self.sizeMetrics(for: currentRenderMode, baseSize: currentSize).preferredSize
-        let needsRelayout = previousStyle != currentStyle || previousSize != currentPreferredSize
+        currentRenderMode = rendering.mode
+        currentStyle = rendering.style
+        currentSize = rendering.baseSize
+        currentMetrics = rendering.metrics
+        let needsRelayout = previousStyle != currentStyle || previousSize != preferredSize
 
         if frame.size != preferredSize {
             frame.size = preferredSize
@@ -149,7 +209,7 @@ final class HaloView: NSView {
             layoutIndicatorLayers()
         }
         updateIndicatorAppearance()
-        lastAppliedSettings = settings
+        lastRendering = rendering
     }
 
     private func configureLayers() {
@@ -306,53 +366,6 @@ final class HaloView: NSView {
         }
     }
 
-    private func makeRenderMode(for settings: ResolvedIndicatorSettings) -> RenderMode {
-        switch settings.style {
-        case .none:
-            return .none
-        case .halo, .ring, .dot:
-            return .shape(settings.style)
-        case .customImage:
-            guard let image = loadCustomImage(from: settings.customImagePath) else {
-                return .shape(Constants.customImageFallbackStyle)
-            }
-            return .image(image)
-        }
-    }
-
-    private func loadCustomImage(from path: String?) -> CGImage? {
-        guard
-            let path = path?.trimmingCharacters(in: .whitespacesAndNewlines),
-            !path.isEmpty
-        else {
-            cachedImage = nil
-            return nil
-        }
-
-        if let cachedImage, cachedImage.path == path {
-            return cachedImage.image
-        }
-
-        let trimmedImage = Self.loadTrimmedImage(at: path)
-        cachedImage = CachedImage(path: path, image: trimmedImage)
-        return trimmedImage
-    }
-
-    private func clampedSize(for requestedSize: Double, style: IndicatorStyle) -> CGFloat {
-        CGFloat(IndicatorSizePolicy.normalized(requestedSize, fallback: style.fallbackSize))
-    }
-
-    private func resolvedStyle(for renderMode: RenderMode) -> IndicatorStyle {
-        switch renderMode {
-        case .none:
-            return .none
-        case .shape(let style):
-            return style
-        case .image:
-            return .customImage
-        }
-    }
-
     private func clearShapeLayers() {
         for layer in [outerGlowLayer, midGlowLayer, coreLayer] {
             layer.fillColor = NSColor.clear.cgColor
@@ -425,146 +438,76 @@ final class HaloView: NSView {
         )
     }
 
+
+    /// Resolve the file once per layout pass. A fitted copy only changes geometry.
+    struct Rendering: Equatable {
+        let settings: ResolvedIndicatorSettings
+        fileprivate let mode: RenderMode
+        fileprivate let style: IndicatorStyle
+        fileprivate let baseSize: CGFloat
+        fileprivate let metrics: SizeMetrics
+
+        var visualSize: CGSize { metrics.visualSize }
+
+        init(_ settings: ResolvedIndicatorSettings) {
+            let mode: RenderMode
+            switch settings.style {
+            case .none:
+                mode = .none
+            case .customImage:
+                if let path = settings.customImagePath?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !path.isEmpty, let image = IndicatorImageCache.shared.image(at: path) {
+                    mode = .image(image)
+                } else {
+                    mode = .shape(Constants.customImageFallbackStyle)
+                }
+            default:
+                mode = .shape(settings.style)
+            }
+            self.init(settings, mode: mode)
+        }
+
+        private init(_ settings: ResolvedIndicatorSettings, mode: RenderMode) {
+            self.settings = settings
+            self.mode = mode
+            switch mode {
+            case .none: style = .none
+            case .shape(let shape): style = shape
+            case .image: style = .customImage
+            }
+            baseSize = CGFloat(IndicatorSizePolicy.normalized(settings.size, fallback: style.fallbackSize))
+            metrics = HaloView.sizeMetrics(for: mode, baseSize: baseSize)
+        }
+
+        static func == (lhs: Rendering, rhs: Rendering) -> Bool {
+            guard lhs.settings == rhs.settings, lhs.style == rhs.style else { return false }
+            if case .image(let a) = lhs.mode, case .image(let b) = rhs.mode { return a === b }
+            return true
+        }
+
+        func fitted(in availableSize: CGSize) -> Rendering {
+            guard availableSize.width.isFinite, availableSize.height.isFinite,
+                  availableSize.width > 0, availableSize.height > 0,
+                  settings.size.isFinite, settings.size > 0,
+                  visualSize.width > 0, visualSize.height > 0 else { return self }
+            let maxWidth = max(CGFloat(IndicatorSizePolicy.minimum), availableSize.width - metrics.padding * 2)
+            let maxHeight = max(CGFloat(IndicatorSizePolicy.minimum), availableSize.height - metrics.padding * 2)
+            let scale = min(maxWidth / visualSize.width, maxHeight / visualSize.height)
+            guard scale.isFinite, scale > 0, scale < 1 else { return self }
+            let size = IndicatorSizePolicy.normalized(floor(settings.size * Double(scale)), fallback: style.fallbackSize)
+            return Rendering(settings.replacingSize(size), mode: mode)
+        }
+    }
+
     static func preferredSize(for settings: ResolvedIndicatorSettings) -> CGSize {
-        sizeMetrics(for: settings).preferredSize
+        Rendering(settings).metrics.preferredSize
     }
 
     static func visualSize(for settings: ResolvedIndicatorSettings) -> CGSize {
-        sizeMetrics(for: settings).visualSize
-    }
-
-    static func renderingPadding(for settings: ResolvedIndicatorSettings) -> CGFloat {
-        sizeMetrics(for: settings).padding
+        Rendering(settings).visualSize
     }
 
     static func settings(_ settings: ResolvedIndicatorSettings, fittingIn availableSize: CGSize) -> ResolvedIndicatorSettings {
-        guard
-            availableSize.width.isFinite,
-            availableSize.height.isFinite,
-            availableSize.width > 0,
-            availableSize.height > 0,
-            settings.size.isFinite,
-            settings.size > 0
-        else {
-            return settings
-        }
-
-        let metrics = sizeMetrics(for: settings)
-        guard metrics.visualSize.width > 0, metrics.visualSize.height > 0 else {
-            return settings
-        }
-
-        let maxVisualWidth = max(CGFloat(IndicatorSizePolicy.minimum), availableSize.width - (metrics.padding * 2))
-        let maxVisualHeight = max(CGFloat(IndicatorSizePolicy.minimum), availableSize.height - (metrics.padding * 2))
-
-        guard metrics.visualSize.width > maxVisualWidth || metrics.visualSize.height > maxVisualHeight else {
-            return settings
-        }
-
-        let scale = min(maxVisualWidth / metrics.visualSize.width, maxVisualHeight / metrics.visualSize.height)
-        guard scale.isFinite, scale > 0 else {
-            return settings
-        }
-
-        let fittedSize = IndicatorSizePolicy.normalized(
-            floor(settings.size * Double(scale)),
-            fallback: settings.style.fallbackSize
-        )
-        return settings.replacingSize(fittedSize)
-    }
-
-    private static func sizeMetrics(for settings: ResolvedIndicatorSettings) -> SizeMetrics {
-        let normalizedPath = settings.customImagePath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let cacheKey = "\(settings.style.rawValue)|\(normalizedPath)|\(settings.size)"
-        if let cache = preferredSizeCache, cache.key == cacheKey {
-            return cache.metrics
-        }
-
-        let baseSize = clampedSizeValue(for: settings.size, style: settings.style)
-        let renderMode: RenderMode
-
-        switch settings.style {
-        case .none:
-            renderMode = .none
-        case .halo, .ring, .dot:
-            renderMode = .shape(settings.style)
-        case .customImage:
-            if let image = loadTrimmedImage(at: normalizedPath) {
-                renderMode = .image(image)
-            } else {
-                renderMode = .shape(Constants.customImageFallbackStyle)
-            }
-        }
-
-        let metrics = Self.sizeMetrics(for: renderMode, baseSize: baseSize)
-        preferredSizeCache = PreferredSizeCacheEntry(key: cacheKey, metrics: metrics)
-        return metrics
-    }
-
-    private static func loadTrimmedImage(at path: String) -> CGImage? {
-        guard !path.isEmpty else { return nil }
-        let image = NSImage(contentsOfFile: path)
-        let cgImage = image?.cgImage(forProposedRect: nil, context: nil, hints: nil)
-        return cgImage.flatMap(trimTransparentPadding(from:))
-    }
-
-    private static func clampedSizeValue(for requestedSize: Double, style: IndicatorStyle) -> CGFloat {
-        CGFloat(IndicatorSizePolicy.normalized(requestedSize, fallback: style.fallbackSize))
-    }
-
-    private static func trimTransparentPadding(from image: CGImage) -> CGImage {
-        let width = image.width
-        let height = image.height
-
-        guard width > 0, height > 0 else { return image }
-
-        let bytesPerPixel = 4
-        let bitsPerComponent = 8
-        let bytesPerRow = width * bytesPerPixel
-        var pixelBuffer = [UInt8](repeating: 0, count: height * bytesPerRow)
-
-        guard let context = CGContext(
-            data: &pixelBuffer,
-            width: width,
-            height: height,
-            bitsPerComponent: bitsPerComponent,
-            bytesPerRow: bytesPerRow,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            return image
-        }
-
-        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-
-        var minX = width
-        var minY = height
-        var maxX = -1
-        var maxY = -1
-
-        for y in 0..<height {
-            for x in 0..<width {
-                let alphaIndex = y * bytesPerRow + x * bytesPerPixel + 3
-                if pixelBuffer[alphaIndex] > 0 {
-                    minX = min(minX, x)
-                    minY = min(minY, y)
-                    maxX = max(maxX, x)
-                    maxY = max(maxY, y)
-                }
-            }
-        }
-
-        guard maxX >= minX, maxY >= minY else {
-            return image
-        }
-
-        let cropRect = CGRect(
-            x: minX,
-            y: minY,
-            width: maxX - minX + 1,
-            height: maxY - minY + 1
-        )
-
-        return image.cropping(to: cropRect) ?? image
+        Rendering(settings).fitted(in: availableSize).settings
     }
 }
